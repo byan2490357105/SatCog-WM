@@ -122,26 +122,192 @@ class SatFireSimCFDataset(Dataset):
 
 
 class WildfireSpreadTSDataset(Dataset):
-    """Real-world satellite adapter for WildfireSpreadTS (NeurIPS 2023, 23-channel HDF5/NPZ)."""
+    """Real-world satellite adapter for WildfireSpreadTS (NeurIPS 2023, 23-ch GeoTIFF or HDF5/NPZ)."""
 
-    def __init__(self, data_dir: str, seq_len: int = 8, patch_size: int = 64) -> None:
+    # Official 23-channel indices verified on WildfireSpreadTS GeoTIFFs
+    CH_M11 = 0
+    CH_NDVI = 3
+    CH_WIND_SPD = 6
+    CH_WIND_DIR = 7
+    CH_ERC = 10
+    CH_SLOPE = 12
+    CH_ASPECT = 13
+    CH_ELEV = 14
+    CH_FCST_WIND_SPD = 18
+    CH_FCST_WIND_DIR = 19
+    CH_ACTIVE_FIRE = 22
+
+    def __init__(
+        self,
+        data_dir: str,
+        years: Optional[List[str]] = None,
+        seq_len: int = 5,
+        patch_size: int = 64,
+        smoke_occlusion_rate: float = 0.25,
+        max_samples: int = 0,
+        stride: int = 2,
+        seed: int = 42,
+        preload_ram: bool = False,
+    ) -> None:
         self.data_dir = Path(data_dir)
+        # Auto-descend if caller passed parent kaggle dataset root
+        if (self.data_dir / "WildfireSpreadTS").is_dir():
+            self.data_dir = self.data_dir / "WildfireSpreadTS"
+
+        self.years = [str(y) for y in years] if years else None
         self.seq_len = seq_len
         self.patch_size = patch_size
-        self.files = sorted(list(self.data_dir.glob("*.h5")) + list(self.data_dir.glob("*.npz")))
-        if not self.files:
-            raise FileNotFoundError(
-                f"No WildfireSpreadTS .h5/.npz files found in {self.data_dir}. "
-                "Download from Zenodo (WildfireSpreadTS) and pass --data-dir."
+        self.smoke_occlusion_rate = float(smoke_occlusion_rate)
+        self.seed = seed
+
+        # Mode A: legacy .h5/.npz files
+        self.legacy_files = sorted(list(self.data_dir.glob("*.h5")) + list(self.data_dir.glob("*.npz")))
+        self.windows: List[List[Path]] = []
+
+        if not self.legacy_files:
+            # Mode B: official <YEAR>/<fire_id>/<YYYY-MM-DD>.tif tree
+            year_dirs = (
+                [self.data_dir / y for y in self.years if (self.data_dir / y).is_dir()]
+                if self.years
+                else sorted([p for p in self.data_dir.iterdir() if p.is_dir() and p.name.isdigit()])
             )
+            if not year_dirs:
+                # Also handle pointing directly at a year directory
+                year_dirs = [self.data_dir]
+
+            for ydir in year_dirs:
+                fire_dirs = sorted([d for d in ydir.iterdir() if d.is_dir()])
+                for fdir in fire_dirs:
+                    tifs = sorted(fdir.glob("*.tif"))
+                    if len(tifs) < self.seq_len:
+                        continue
+                    for s_idx in range(0, len(tifs) - self.seq_len + 1, max(1, stride)):
+                        self.windows.append(tifs[s_idx : s_idx + self.seq_len])
+
+            if not self.windows:
+                raise FileNotFoundError(
+                    f"No WildfireSpreadTS .tif fire sequences (len>={self.seq_len}) or .h5/.npz found in {self.data_dir}."
+                )
+
+            rng = np.random.default_rng(self.seed)
+            order = rng.permutation(len(self.windows))
+            self.windows = [self.windows[i] for i in order]
+            if max_samples > 0 and len(self.windows) > max_samples:
+                self.windows = self.windows[:max_samples]
+
+        self._cache: Optional[List[Dict[str, torch.Tensor]]] = None
+        if preload_ram and self.windows:
+            self._cache = []
+            total = len(self.windows)
+            for i in range(total):
+                self._cache.append(self._load_tif_window(self.windows[i], i))
+                if (i + 1) % 100 == 0 or (i + 1) == total:
+                    print(f"  Preloaded {i + 1}/{total} WildfireSpreadTS sequences into RAM")
 
     def __len__(self) -> int:
-        return len(self.files)
+        return len(self.legacy_files) if self.legacy_files else len(self.windows)
+
+    def _crop_or_pad(self, arr: np.ndarray, cr: int, cc: int) -> np.ndarray:
+        """Crop (T, C, H, W) around (cr, cc) to (T, C, P, P) with zero-padding at borders."""
+        t, c, h, w = arr.shape
+        p = self.patch_size
+        half = p // 2
+        r0, r1 = cr - half, cr - half + p
+        c0, c1 = cc - half, cc - half + p
+
+        out = np.zeros((t, c, p, p), dtype=np.float32)
+        sr0, sr1 = max(0, r0), min(h, r1)
+        sc0, sc1 = max(0, c0), min(w, c1)
+        dr0, dr1 = sr0 - r0, sr1 - r0
+        dc0, dc1 = sc0 - c0, sc1 - c0
+        if sr1 > sr0 and sc1 > sc0:
+            out[:, :, dr0:dr1, dc0:dc1] = arr[:, :, sr0:sr1, sc0:sc1]
+        return out
+
+    def _load_tif_window(self, paths: List[Path], idx: int) -> Dict[str, torch.Tensor]:
+        import rasterio
+
+        frames = []
+        for p in paths:
+            with rasterio.open(p) as src:
+                frames.append(src.read().astype(np.float32))
+        arr = np.stack(frames, axis=0)  # (T, 23, H, W)
+
+        _, _, h, w = arr.shape
+        # Locate active fire centroid (prefer day 0, else first day with active fire)
+        cr, cc = h // 2, w // 2
+        for t in range(arr.shape[0]):
+            pts = np.argwhere(np.nan_to_num(arr[t, self.CH_ACTIVE_FIRE], nan=0.0) > 0.0)
+            if len(pts) > 0:
+                cr = int(np.median(pts[:, 0]))
+                cc = int(np.median(pts[:, 1]))
+                break
+
+        crop = self._crop_or_pad(arr, cr, cc)  # (T, 23, 64, 64)
+        t_use = crop.shape[0]
+
+        # Build 5-channel geophysical static context (64x64)
+        ndvi = np.clip(np.nan_to_num(crop[0, self.CH_NDVI], nan=0.0) / 10000.0, -0.2, 1.0)
+        elev = np.clip(np.nan_to_num(crop[0, self.CH_ELEV], nan=0.0) / 3000.0, 0.0, 1.5)
+        slope_rad = np.deg2rad(np.nan_to_num(crop[0, self.CH_SLOPE], nan=0.0))
+        aspect_rad = np.deg2rad(np.nan_to_num(crop[0, self.CH_ASPECT], nan=0.0))
+        slope_r = np.clip(np.tan(slope_rad) * np.cos(aspect_rad), -1.0, 1.0)
+        slope_c = np.clip(np.tan(slope_rad) * np.sin(aspect_rad), -1.0, 1.0)
+        erc = np.clip(np.nan_to_num(crop[0, self.CH_ERC], nan=0.0) / 100.0, 0.0, 1.5)
+        static_ctx = np.stack([ndvi, elev, slope_r, slope_c, erc], axis=0).astype(np.float32)
+
+        active_gt = (np.nan_to_num(crop[:, self.CH_ACTIVE_FIRE], nan=0.0) > 0.0).astype(np.float32)[:, None, :, :]
+        burned_gt = np.maximum.accumulate(active_gt, axis=0)
+
+        # Synthesize 8x8 coarse GOES thermal obs + real/controlled smoke occlusion
+        goes_clear = active_gt.reshape(t_use, 1, 8, 8, 8, 8).mean(axis=(3, 5))
+        nan_mask = np.isnan(crop[:, self.CH_M11]) | np.isnan(crop[:, self.CH_NDVI])
+        smoke_seq = (nan_mask.reshape(t_use, 1, 8, 8, 8, 8).mean(axis=(3, 5)) > 0.45).astype(np.float32)
+
+        if self.smoke_occlusion_rate > 0.0:
+            rng = np.random.default_rng(self.seed * 997 + idx)
+            for t in range(t_use):
+                if rng.random() < self.smoke_occlusion_rate:
+                    r0 = int(rng.integers(0, 5))
+                    c0 = int(rng.integers(0, 5))
+                    smoke_seq[t, 0, r0 : r0 + 4, c0 : c0 + 4] = 1.0
+
+        goes_seq = (goes_clear * (1.0 - smoke_seq)).astype(np.float32)
+
+        # Daily wind vector (speed_norm, cos(dir), sin(dir))
+        wind_seq = np.zeros((t_use, 3), dtype=np.float32)
+        for t in range(t_use):
+            spd_map = crop[t, self.CH_WIND_SPD]
+            dir_map = crop[t, self.CH_WIND_DIR]
+            if np.isnan(spd_map).all():
+                spd_map = crop[t, self.CH_FCST_WIND_SPD]
+                dir_map = crop[t, self.CH_FCST_WIND_DIR]
+            spd = float(np.nanmean(spd_map)) if not np.isnan(spd_map).all() else 4.0
+            wdir = float(np.nanmean(dir_map)) if not np.isnan(dir_map).all() else 225.0
+            rad = np.deg2rad(wdir)
+            wind_seq[t] = [float(np.clip(spd / 20.0, 0.0, 1.5)), float(np.cos(rad)), float(np.sin(rad))]
+
+        action_seq = np.zeros((t_use, 2, self.patch_size, self.patch_size), dtype=np.float32)
+
+        return {
+            "static_ctx": torch.from_numpy(static_ctx),
+            "goes_seq": torch.from_numpy(goes_seq),
+            "smoke_seq": torch.from_numpy(smoke_seq),
+            "action_seq": torch.from_numpy(action_seq),
+            "wind_seq": torch.from_numpy(wind_seq),
+            "active_gt": torch.from_numpy(active_gt),
+            "burned_gt": torch.from_numpy(burned_gt),
+        }
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
-        path = self.files[idx]
+        if self._cache is not None:
+            return self._cache[idx]
+        if self.windows:
+            return self._load_tif_window(self.windows[idx], idx)
+
+        path = self.legacy_files[idx]
         if path.suffix == ".npz":
-            arr = np.load(path)["data"]  # Expected (T, 23, H, W)
+            arr = np.load(path)["data"]
         else:
             import h5py
 
@@ -155,12 +321,9 @@ class WildfireSpreadTSDataset(Dataset):
         cw0 = max(0, (w - self.patch_size) // 2)
         crop = arr[:t_use, :, ch0 : ch0 + self.patch_size, cw0 : cw0 + self.patch_size].astype(np.float32)
 
-        # Map standard WildfireSpreadTS channels: VIIRS active fire (ch 22), DEM/slope/NDVI.
         static_ctx = np.nan_to_num(crop[0, :5], nan=0.0)
         active_gt = (np.nan_to_num(crop[:, -1:], nan=0.0) > 0).astype(np.float32)
         burned_gt = np.maximum.accumulate(active_gt, axis=0)
-
-        # Synthesize 8x8 GOES coarse thermal obs from real VIIRS 375m sequence.
         goes_seq = active_gt.reshape(t_use, 1, 8, 8, 8, 8).mean(axis=(3, 5))
         smoke_seq = np.zeros_like(goes_seq)
         action_seq = np.zeros((t_use, 2, self.patch_size, self.patch_size), dtype=np.float32)

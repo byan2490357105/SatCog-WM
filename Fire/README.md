@@ -32,6 +32,7 @@ python run_california_demo.py --use-ollama --ollama-model qwen2.5:1.5b
   - `model.py`：`<10M` 参数可训练 JEPA/RSSM 世界模型（含遮挡门控 FiLM、表面阻隔与风驱飞火旁路、ONNX 导出包装器）
   - `datasets.py`：`SatFireSimCFDataset`、`WildfireSpreadTSDataset` 与 `NIFCFirelineEvaluator`
   - `train_world_model.py` & `export_and_benchmark_onnx.py`：支持单卡 GPU 训练与 ONNX INT8 量化延迟压测
+  - `benchmark_wildfirespreadts.py` & [`SatFire_WM_Kaggle_WildfireSpreadTS.ipynb`](SatFire_WM_Kaggle_WildfireSpreadTS.ipynb)：面向真实 **WildfireSpreadTS（2018–2021 年 23 通道 GeoTIFF）** 的 5 模型同场对比基准（`Persistence` / `UNet-2D` / `ConvLSTM` / `SatFire-WM No-Gate` / `SatFire-WM Full`）
 - **3D 连续物理仿真与免费 Google Colab 网页演示**：
   - `physics_sim/`：Rothermel 连续热蔓延、3D 飞火、推土机动态开挖防火带与 Rerun 3D RViz 可视化（详见 [`physics_sim/README.md`](physics_sim/README.md)）
   - [`SatFire_WM_Colab_3D_Demo.ipynb`](SatFire_WM_Colab_3D_Demo.ipynb)：在 Google Colab 免费 T4 GPU 上直接网页交互看 3D 仿真并一键跑通神经世界模型训练与 ONNX 导出
