@@ -4,7 +4,8 @@
 
 ## 文件说明
 
-- `rothermel_solver.py`：连续物理核（温度预热 $\to$ 575 K 点燃 $\to$ 燃料消耗 $\to$ 阴燃焦黑、Rothermel 风坡各向异性热通量、3D 拉格朗日飞火火星与浓烟粒子、两支推土机队逐格开挖防火带）。
+- `rothermel_solver.py`：有量纲 **Rothermel (1972) + USFS 标准可燃物模型（FM1/FM4/SH7/TU5/TL8）+ Osher-Sethian Level-Set 水平集 PDE + Alexander (1985) 椭圆波前 + Albini (1979) 3D 飞火**连续物理核，支持两支推土机队动态开挖矿物土防火带。
+- `verify_physics_laws.py`：**4 项物理定律自动化验真套件**（无风圆形各向同性 & $R_0$ 误差、风场椭圆长宽比 vs Alexander 1985、上坡/下坡非对称加速、熄灭含水率 $M_x$ 与防火带阻隔/飞火越界），输出 `outputs/physics_laws_verification.png` 与 `outputs/physics_laws_report.json`。
 - `rerun_visualizer.py`：云端 RViz 风格 **Rerun 3D 多视口流式演示端**（3D 山体网格、推土机、3D 火星/浓烟、GOES 2km 热视图、实时遥测曲线）。
 - `render_3d_video.py`：无需 Rerun 即可直接运行的 **3D 透视高清 MP4 视频与 6 帧关键帧故事板渲染器**（使用 `matplotlib` + `ffmpeg`）。
 - `dataset_bridge.py`：支持加载真实 **WildfireSpreadTS** 地形底图，并直接导出与 `Fire/neural_wm/` 完全兼容的 `.npz` 训练数据集。

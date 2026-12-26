@@ -1,4 +1,4 @@
-"""Continuous Rothermel heat-flux wildfire solver with 3D spotting embers & dynamic bulldozers."""
+"""Dimensional Rothermel (1972) + Osher-Sethian Level-Set PDE + Albini (1979) 3D Spotting Wildfire Solver."""
 
 from __future__ import annotations
 
@@ -6,6 +6,266 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 import numpy as np
 from scipy.ndimage import binary_dilation, gaussian_filter
+
+KG_M2_PER_LB_FT2 = 4.882427636
+FT_PER_M = 3.280839895
+M_PER_FT = 0.3048
+KW_M2_PER_BTU_FT2_MIN = 0.189271
+MS_TO_FT_MIN = 196.850394
+MPH_TO_MS = 0.44704
+
+
+@dataclass(frozen=True)
+class FuelModelSpec:
+    """USFS Anderson-13 / Scott-Burgan FM40 fuel bed physical parameters."""
+
+    code: str
+    name: str
+    w0_lb_ft2: float
+    depth_ft: float
+    sav_ft_inv: float
+    mx_extinction: float
+    heat_btu_lb: float = 8000.0
+    rho_p_lb_ft3: float = 32.0
+    st_total_mineral: float = 0.0555
+    se_eff_mineral: float = 0.010
+    waf: float = 0.40
+
+
+USFS_FUEL_MODELS: Dict[str, FuelModelSpec] = {
+    "FM1": FuelModelSpec(
+        code="FM1",
+        name="Anderson 1 - Short Grass",
+        w0_lb_ft2=0.034,
+        depth_ft=1.0,
+        sav_ft_inv=3500.0,
+        mx_extinction=0.12,
+        waf=0.36,
+    ),
+    "FM4": FuelModelSpec(
+        code="FM4",
+        name="Anderson 4 - Southern California Chaparral",
+        w0_lb_ft2=0.598,
+        depth_ft=6.0,
+        sav_ft_inv=1739.0,
+        mx_extinction=0.20,
+        waf=0.45,
+    ),
+    "SH7": FuelModelSpec(
+        code="SH7",
+        name="Scott-Burgan SH7 - Very High Load Dry Shrub",
+        w0_lb_ft2=0.455,
+        depth_ft=6.0,
+        sav_ft_inv=750.0,
+        mx_extinction=0.15,
+        waf=0.45,
+    ),
+    "TU5": FuelModelSpec(
+        code="TU5",
+        name="Scott-Burgan TU5 - Very High Load Timber-Understory",
+        w0_lb_ft2=0.367,
+        depth_ft=1.0,
+        sav_ft_inv=1500.0,
+        mx_extinction=0.25,
+        waf=0.30,
+    ),
+    "TL8": FuelModelSpec(
+        code="TL8",
+        name="Scott-Burgan TL8 - Long-Needle Litter",
+        w0_lb_ft2=0.266,
+        depth_ft=0.3,
+        sav_ft_inv=1800.0,
+        mx_extinction=0.35,
+        waf=0.25,
+    ),
+}
+
+
+def alexander_1985_lw_ratio(wind_midflame_ms: float) -> float:
+    """Alexander (1985) elliptical length-to-width ratio from midflame wind speed (m/s)."""
+    u = max(0.0, float(wind_midflame_ms))
+    lw = 0.936 * np.exp(0.2566 * u) + 0.461 * np.exp(-0.1548 * u) - 0.397
+    return float(np.clip(lw, 1.0, 8.0))
+
+
+def rothermel_1972_point(
+    fuel: FuelModelSpec,
+    moisture: float,
+    wind_midflame_ms: float = 0.0,
+    slope_tan: float = 0.0,
+) -> Dict[str, float]:
+    """Exact USDA Forest Service INT-115 / Andrews (2018) GTR-371 Rothermel (1972) point solver."""
+    w0 = max(0.0, float(fuel.w0_lb_ft2))
+    delta = max(1e-4, float(fuel.depth_ft))
+    sigma = max(100.0, float(fuel.sav_ft_inv))
+    mx = max(1e-3, float(fuel.mx_extinction))
+    mf = max(0.0, float(moisture))
+
+    if w0 <= 1e-6 or mf >= mx:
+        return {
+            "r0_m_min": 0.0,
+            "ros_head_m_min": 0.0,
+            "phi_w": 0.0,
+            "phi_s": 0.0,
+            "ir_kw_m2": 0.0,
+            "byram_kw_m": 0.0,
+            "eta_m": 0.0,
+            "residence_min": 384.0 / sigma,
+            "beta": 0.0,
+            "beta_op": 3.348 * (sigma ** -0.8189),
+        }
+
+    rho_b = w0 / delta
+    beta = rho_b / fuel.rho_p_lb_ft3
+    beta_op = 3.348 * (sigma ** -0.8189)
+    beta_ratio = max(1e-4, beta / beta_op)
+
+    sigma_15 = sigma ** 1.5
+    gamma_max = sigma_15 / (495.0 + 0.0594 * sigma_15)
+    a_exp = 133.0 * (sigma ** -0.7913)
+    gamma_prime = gamma_max * (beta_ratio ** a_exp) * np.exp(a_exp * (1.0 - beta_ratio))
+
+    wn = w0 * (1.0 - fuel.st_total_mineral)
+    rm = min(1.0, mf / mx)
+    eta_m = max(0.0, 1.0 - 2.59 * rm + 5.11 * (rm ** 2) - 3.52 * (rm ** 3))
+    eta_s = min(1.0, 0.174 * (fuel.se_eff_mineral ** -0.19))
+
+    ir_btu = gamma_prime * wn * fuel.heat_btu_lb * eta_m * eta_s
+    ir_kw_m2 = ir_btu * KW_M2_PER_BTU_FT2_MIN
+
+    xi = np.exp((0.792 + 0.681 * (sigma ** 0.5)) * (beta + 0.1)) / (192.0 + 0.2595 * sigma)
+    eps = np.exp(-138.0 / sigma)
+    q_ig = 250.0 + 1116.0 * mf
+    r0_ft_min = (ir_btu * xi) / max(1e-6, rho_b * eps * q_ig)
+    r0_m_min = r0_ft_min * M_PER_FT
+
+    u_ft_min = max(0.0, float(wind_midflame_ms)) * MS_TO_FT_MIN
+    if u_ft_min > 0.0 and ir_btu > 0.0:
+        u_eff = min(u_ft_min, 0.9 * ir_btu)
+        c_coef = 7.47 * np.exp(-0.133 * (sigma ** 0.55))
+        b_exp = 0.02526 * (sigma ** 0.54)
+        e_exp = 0.715 * np.exp(-3.59e-4 * sigma)
+        phi_w = c_coef * (u_eff ** b_exp) * (beta_ratio ** (-e_exp))
+    else:
+        phi_w = 0.0
+
+    tan_s = max(0.0, float(slope_tan))
+    phi_s = 5.275 * (max(1e-5, beta) ** -0.3) * (tan_s ** 2)
+
+    ros_head_ft_min = r0_ft_min * (1.0 + phi_w + phi_s)
+    ros_head_m_min = ros_head_ft_min * M_PER_FT
+    residence_min = 384.0 / sigma
+    byram_kw_m = (ir_kw_m2 * residence_min * ros_head_m_min) / 60.0
+
+    return {
+        "r0_m_min": float(r0_m_min),
+        "ros_head_m_min": float(ros_head_m_min),
+        "phi_w": float(phi_w),
+        "phi_s": float(phi_s),
+        "ir_kw_m2": float(ir_kw_m2),
+        "byram_kw_m": float(byram_kw_m),
+        "eta_m": float(eta_m),
+        "residence_min": float(residence_min),
+        "beta": float(beta),
+        "beta_op": float(beta_op),
+    }
+
+
+def compute_rothermel_fields(
+    fuel_kg_m2: np.ndarray,
+    moisture: np.ndarray,
+    slope_r: np.ndarray,
+    slope_c: np.ndarray,
+    fuel_model: FuelModelSpec,
+    wind_20ft_mph: float,
+    wind_ur: float,
+    wind_uc: float,
+) -> Dict[str, np.ndarray]:
+    """Vectorized 2D Rothermel (1972) + Finney (1998) wind-slope spread fields."""
+    w0 = np.maximum(0.0, fuel_kg_m2 / KG_M2_PER_LB_FT2)
+    delta = max(1e-4, fuel_model.depth_ft)
+    sigma = max(100.0, fuel_model.sav_ft_inv)
+    mx = max(1e-3, fuel_model.mx_extinction)
+    mf = np.maximum(0.0, moisture)
+
+    active_fuel = (w0 > 1e-4) & (mf < mx)
+
+    rho_b = np.where(active_fuel, w0 / delta, 1e-6)
+    beta = np.clip(rho_b / fuel_model.rho_p_lb_ft3, 1e-5, 0.5)
+    beta_op = 3.348 * (sigma ** -0.8189)
+    beta_ratio = np.clip(beta / beta_op, 1e-3, 20.0)
+
+    sigma_15 = sigma ** 1.5
+    gamma_max = sigma_15 / (495.0 + 0.0594 * sigma_15)
+    a_exp = 133.0 * (sigma ** -0.7913)
+    gamma_prime = gamma_max * (beta_ratio ** a_exp) * np.exp(a_exp * (1.0 - beta_ratio))
+
+    wn = w0 * (1.0 - fuel_model.st_total_mineral)
+    rm = np.clip(mf / mx, 0.0, 1.0)
+    eta_m = np.maximum(0.0, 1.0 - 2.59 * rm + 5.11 * (rm ** 2) - 3.52 * (rm ** 3))
+    eta_s = min(1.0, 0.174 * (fuel_model.se_eff_mineral ** -0.19))
+
+    ir_btu = np.where(active_fuel, gamma_prime * wn * fuel_model.heat_btu_lb * eta_m * eta_s, 0.0)
+    ir_kw_m2 = ir_btu * KW_M2_PER_BTU_FT2_MIN
+
+    xi = np.exp((0.792 + 0.681 * (sigma ** 0.5)) * (beta + 0.1)) / (192.0 + 0.2595 * sigma)
+    eps = np.exp(-138.0 / sigma)
+    q_ig = 250.0 + 1116.0 * mf
+    r0_ft_min = np.where(active_fuel, (ir_btu * xi) / np.maximum(1e-6, rho_b * eps * q_ig), 0.0)
+    r0_m_min = r0_ft_min * M_PER_FT
+
+    u_mid_ms = max(0.0, float(wind_20ft_mph)) * MPH_TO_MS * fuel_model.waf
+    u_ft_min = u_mid_ms * MS_TO_FT_MIN
+    c_coef = 7.47 * np.exp(-0.133 * (sigma ** 0.55))
+    b_exp = 0.02526 * (sigma ** 0.54)
+    e_exp = 0.715 * np.exp(-3.59e-4 * sigma)
+
+    if u_ft_min > 0.0:
+        u_eff = np.minimum(u_ft_min, 0.9 * np.maximum(ir_btu, 1e-6))
+        phi_w = np.where(active_fuel, c_coef * (u_eff ** b_exp) * (beta_ratio ** (-e_exp)), 0.0)
+    else:
+        phi_w = np.zeros_like(w0)
+
+    # Upslope vector (grad elev) and Finney vector addition phi_w * u_w + phi_s * u_s
+    slope_mag = np.hypot(slope_r, slope_c)
+    upslope_ur = np.where(slope_mag > 1e-6, slope_r / np.maximum(slope_mag, 1e-6), 0.0)
+    upslope_uc = np.where(slope_mag > 1e-6, slope_c / np.maximum(slope_mag, 1e-6), 0.0)
+    phi_s = np.where(active_fuel, 5.275 * (beta ** -0.3) * (slope_mag ** 2), 0.0)
+
+    vec_r = phi_w * wind_ur + phi_s * upslope_ur
+    vec_c = phi_w * wind_uc + phi_s * upslope_uc
+    phi_eff = np.hypot(vec_r, vec_c)
+
+    head_ur = np.where(phi_eff > 1e-6, vec_r / np.maximum(phi_eff, 1e-6), wind_ur)
+    head_uc = np.where(phi_eff > 1e-6, vec_c / np.maximum(phi_eff, 1e-6), wind_uc)
+
+    ros_head_m_min = r0_m_min * (1.0 + phi_eff)
+    residence_min = 384.0 / sigma
+    byram_kw_m = (ir_kw_m2 * residence_min * ros_head_m_min) / 60.0
+
+    # Equivalent midflame wind speed from phi_eff (Finney 1998) for elliptical L/W
+    denom_w = np.maximum(1e-6, c_coef * (beta_ratio ** (-e_exp)))
+    u_eq_ft_min = np.where(phi_eff > 1e-5, (phi_eff / denom_w) ** (1.0 / b_exp), 0.0)
+    u_eq_ms = np.clip(u_eq_ft_min / MS_TO_FT_MIN, 0.0, 20.0)
+    lw_ratio = np.clip(
+        0.936 * np.exp(0.2566 * u_eq_ms) + 0.461 * np.exp(-0.1548 * u_eq_ms) - 0.397,
+        1.0,
+        8.0,
+    )
+
+    return {
+        "r0_m_min": r0_m_min.astype(np.float32),
+        "ros_head_m_min": ros_head_m_min.astype(np.float32),
+        "phi_w": phi_w.astype(np.float32),
+        "phi_s": phi_s.astype(np.float32),
+        "phi_eff": phi_eff.astype(np.float32),
+        "head_ur": head_ur.astype(np.float32),
+        "head_uc": head_uc.astype(np.float32),
+        "lw_ratio": lw_ratio.astype(np.float32),
+        "ir_kw_m2": ir_kw_m2.astype(np.float32),
+        "byram_kw_m": byram_kw_m.astype(np.float32),
+        "residence_min": np.full_like(r0_m_min, residence_min, dtype=np.float32),
+    }
 
 
 @dataclass
@@ -21,6 +281,7 @@ class TerrainSpec:
     moisture: np.ndarray          # (N, N) fuel moisture ratio (0.04..0.35)
     wui_value: np.ndarray         # (N, N) normalized community asset value (sum=1)
     wui_mask: np.ndarray          # (N, N) boolean urban interface footprint
+    fuel_model: FuelModelSpec = field(default_factory=lambda: USFS_FUEL_MODELS["FM4"])
 
 
 def build_california_palisades_terrain(size: int = 96) -> TerrainSpec:
@@ -39,11 +300,11 @@ def build_california_palisades_terrain(size: int = 96) -> TerrainSpec:
 
     grad_r, grad_c = np.gradient(elev_m, cell_size_m)
 
-    # Dense chaparral in canyons/ridges; lighter fuel in coastal urban zone (SW).
+    # Dense chaparral in canyons/ridges (FM4 ~2.92 kg/m^2); lighter fuel in coastal urban zone (SW).
     urban_mask = (rn >= 0.58) & (cn <= 0.44) & (elev_m < 380.0)
     corridor = np.exp(-((rn - (0.72 - 0.72 * cn)) ** 2) / 0.022)
-    fuel = np.where(urban_mask, 0.75, 2.25 + 0.55 * corridor).astype(np.float32)
-    moisture = np.where(urban_mask, 0.14, 0.065).astype(np.float32)
+    fuel = np.where(urban_mask, 0.95, 2.55 + 0.55 * corridor).astype(np.float32)
+    moisture = np.where(urban_mask, 0.13, 0.060).astype(np.float32)
 
     # Coastal WUI asset concentration (Palisades-style neighborhoods).
     wui_raw = np.exp(-(((rn - 0.76) ** 2) / 0.018 + ((cn - 0.22) ** 2) / 0.022))
@@ -60,6 +321,7 @@ def build_california_palisades_terrain(size: int = 96) -> TerrainSpec:
         moisture=moisture,
         wui_value=wui_val,
         wui_mask=wui_raw > 0.12,
+        fuel_model=USFS_FUEL_MODELS["FM4"],
     )
 
 
@@ -100,14 +362,16 @@ class BulldozerCrew:
 
 @dataclass
 class EmberParticle:
-    """3D Lagrangian spotting ember lofted by convective plume and advected by wind."""
+    """3D Lagrangian spotting ember lofted by Byram buoyancy plume and settling at terminal velocity."""
 
     r: float
     c: float
     z_m: float
-    vr: float
-    vc: float
+    vr_ms: float
+    vc_ms: float
     vz_ms: float
+    max_z_m: float
+    vt_ms: float
     heat_k: float
 
 
@@ -122,7 +386,7 @@ class SmokeParcel:
 
 
 class ContinuousWildfirePhysics:
-    """Continuous temperature/fuel PDE + Rothermel anisotropic flux + 3D embers + bulldozers."""
+    """Dimensional Rothermel (1972) + Osher-Sethian Level-Set PDE + Albini (1979) Spotting + Bulldozers."""
 
     STATE_UNBURNED = 0
     STATE_PREHEATING = 1
@@ -131,35 +395,57 @@ class ContinuousWildfirePhysics:
     STATE_CHARRED = 4
     STATE_FIREBREAK = 5
 
-    def __init__(self, terrain: TerrainSpec, dt_min: float = 3.0, seed: int = 42) -> None:
+    def __init__(
+        self,
+        terrain: TerrainSpec,
+        dt_min: float = 3.0,
+        seed: int = 42,
+        fuel_model: Optional[FuelModelSpec] = None,
+        ignition_rc: Optional[Tuple[int, int]] = None,
+        ignition_radius_m: Optional[float] = None,
+        constant_wind: Optional[Tuple[float, float, float]] = None,
+        enable_spotting: bool = True,
+    ) -> None:
         self.terrain = terrain
         self.n = terrain.size
-        self.dt_min = dt_min
-        self.dt_sec = dt_min * 60.0
+        self.dx = float(terrain.cell_size_m)
+        self.dt_min = float(dt_min)
+        self.dt_sec = self.dt_min * 60.0
         self.rng = np.random.default_rng(seed)
         self.step_idx = 0
+        self.fuel_model = fuel_model or terrain.fuel_model
+        self.constant_wind = constant_wind
+        self.enable_spotting = enable_spotting
 
         self.ambient_k = 295.0
         self.ignition_k = 575.0
         self.temp_k = np.full((self.n, self.n), self.ambient_k, dtype=np.float32)
-        self.fuel = terrain.fuel_kg_m2.copy()
+        self.initial_fuel = terrain.fuel_kg_m2.copy().astype(np.float32)
+        self.fuel = terrain.fuel_kg_m2.copy().astype(np.float32)
         self.hrr_mw = np.zeros((self.n, self.n), dtype=np.float32)
         self.state = np.full((self.n, self.n), self.STATE_UNBURNED, dtype=np.int8)
         self.firebreak_mask = np.zeros((self.n, self.n), dtype=bool)
-        self.burned_mask = np.zeros((self.n, self.n), dtype=bool)
 
-        # Ignite in NE canyon around (0.18*N, 0.72*N).
-        ir, ic = int(0.18 * self.n), int(0.72 * self.n)
-        rad = max(2, self.n // 32)
-        self.temp_k[ir - rad : ir + rad + 1, ic - rad : ic + rad + 1] = 1040.0
-        self.state[ir - rad : ir + rad + 1, ic - rad : ic + rad + 1] = self.STATE_ACTIVE
-        self.burned_mask[ir - rad : ir + rad + 1, ic - rad : ic + rad + 1] = True
+        # Initialize continuous Level-Set signed distance field phi (meters, <= 0 is burned)
+        ir, ic = ignition_rc if ignition_rc is not None else (int(0.18 * self.n), int(0.72 * self.n))
+        r_init = float(ignition_radius_m) if ignition_radius_m is not None else max(1.5 * self.dx, 180.0)
+        rr, cc = np.mgrid[0:self.n, 0:self.n]
+        self._rr_m = (rr * self.dx).astype(np.float32)
+        self._cc_m = (cc * self.dx).astype(np.float32)
+        self.phi = (np.hypot((rr - ir) * self.dx, (cc - ic) * self.dx) - r_init).astype(np.float32)
+
+        self.burned_mask = self.phi <= 0.0
+        self.state[self.burned_mask] = self.STATE_ACTIVE
+        self.temp_k[self.burned_mask] = 1020.0
 
         self.crews: List[BulldozerCrew] = []
         self.embers: List[EmberParticle] = []
         self.smoke_parcels: List[SmokeParcel] = []
 
-        # Telemetry & coarse satellite tracking.
+        # Physical field diagnostics & coarse satellite tracking.
+        self.ros_m_min = np.zeros((self.n, self.n), dtype=np.float32)
+        self.byram_kw_m = np.zeros((self.n, self.n), dtype=np.float32)
+        self.reaction_intensity_kw_m2 = np.zeros((self.n, self.n), dtype=np.float32)
         self.last_surprise_st = 0.25
         self.last_goes_8x8 = np.zeros((8, 8), dtype=np.float32)
         self.last_smoke_pct = 0.0
@@ -169,7 +455,14 @@ class ContinuousWildfirePhysics:
         self.crews.append(crew)
 
     def wind_schedule(self, step: int) -> Tuple[float, float, float]:
-        """Return (wind_mph, unit_dr, unit_dc). Surges to 90 mph Santa Ana after t=45 min."""
+        """Return (wind_20ft_mph, unit_dr, unit_dc). Surges to 90 mph Santa Ana after t=45 min."""
+        if self.constant_wind is not None:
+            mph, dr, dc = self.constant_wind
+            norm = float(np.hypot(dr, dc))
+            if norm < 1e-8:
+                return float(mph), 0.0, 1.0
+            return float(mph), float(dr / norm), float(dc / norm)
+
         t_min = step * self.dt_min
         if t_min < 45.0:
             mph = 35.0
@@ -195,7 +488,6 @@ class ContinuousWildfirePhysics:
                     crew.retreated = True
                     break
                 crew.current_pos = (r, c)
-                # Scrape mineral-soil firebreak ribbon around (r, c).
                 half = max(0, crew.width_cells - 1)
                 r0, r1 = max(0, r - half), min(self.n, r + half + 1)
                 c0, c1 = max(0, c - half), min(self.n, c + half + 1)
@@ -211,68 +503,142 @@ class ContinuousWildfirePhysics:
                     crew.completed = True
                     break
 
+    def _compute_elliptical_normal_speed(self, fields: Dict[str, np.ndarray]) -> np.ndarray:
+        """Richards (1990) / Mallet (2009) normal speed along outward level-set gradient."""
+        padded = np.pad(self.phi, 1, mode="edge")
+        dphi_dr = (padded[2:, 1:-1] - padded[:-2, 1:-1]) / (2.0 * self.dx)
+        dphi_dc = (padded[1:-1, 2:] - padded[1:-1, :-2]) / (2.0 * self.dx)
+        grad_norm = np.hypot(dphi_dr, dphi_dc)
+        nr = np.where(grad_norm > 1e-8, dphi_dr / np.maximum(grad_norm, 1e-8), 0.0)
+        nc = np.where(grad_norm > 1e-8, dphi_dc / np.maximum(grad_norm, 1e-8), 0.0)
+
+        cos_th = np.clip(nr * fields["head_ur"] + nc * fields["head_uc"], -1.0, 1.0)
+        sin2_th = np.maximum(0.0, 1.0 - cos_th ** 2)
+
+        lw = fields["lw_ratio"]
+        ecc = np.sqrt(np.maximum(0.0, 1.0 - 1.0 / (lw ** 2)))
+        r_head = fields["ros_head_m_min"]
+        a = r_head / (1.0 + ecc)
+        c = a * ecc
+        b = a / lw
+
+        normal_speed = c * cos_th + np.sqrt((a ** 2) * (cos_th ** 2) + (b ** 2) * sin2_th)
+        blocked = self.firebreak_mask | (self.fuel <= 0.05) | (self.terrain.moisture >= self.fuel_model.mx_extinction)
+        return np.where(blocked, 0.0, np.maximum(0.0, normal_speed)).astype(np.float32)
+
+    def _step_level_set(self, fields: Dict[str, np.ndarray]) -> None:
+        """Monotone Osher-Sethian Godunov upwind advection with per-substep normal speed."""
+        max_ros = float(np.nanmax(fields["ros_head_m_min"]))
+        if max_ros <= 1e-6:
+            return
+
+        cfl_dt = 0.30 * self.dx / max_ros
+        n_sub = min(400, max(1, int(np.ceil(self.dt_min / cfl_dt))))
+        sub_dt = self.dt_min / float(n_sub)
+
+        phi = self.phi.astype(np.float64)
+        inv_dx = 1.0 / float(self.dx)
+        for _ in range(n_sub):
+            self.phi = phi.astype(np.float32)
+            normal_speed = self._compute_elliptical_normal_speed(fields).astype(np.float64)
+            p = np.pad(phi, 1, mode="edge")
+            dx_minus = (phi - p[1:-1, :-2]) * inv_dx
+            dx_plus = (p[1:-1, 2:] - phi) * inv_dx
+            dy_minus = (phi - p[:-2, 1:-1]) * inv_dx
+            dy_plus = (p[2:, 1:-1] - phi) * inv_dx
+
+            grad_upwind = np.sqrt(
+                np.maximum(dx_minus, 0.0) ** 2
+                + np.minimum(dx_plus, 0.0) ** 2
+                + np.maximum(dy_minus, 0.0) ** 2
+                + np.minimum(dy_plus, 0.0) ** 2
+            )
+            phi = phi - sub_dt * normal_speed * grad_upwind
+
+        self.phi = np.clip(phi, -1e6, 1e6).astype(np.float32)
+
     def _advance_3d_particles(self, wind_mph: float, wr: float, wc: float) -> None:
-        wind_ms = wind_mph * 0.44704
-        # 1) Launch new 3D embers from intense active flames under high wind.
-        active_pts = np.argwhere((self.state == self.STATE_ACTIVE) & (self.temp_k > 830.0))
-        if wind_mph > 58.0 and len(active_pts) > 0:
-            n_spawn = min(14, max(1, len(active_pts) // 18))
+        wind_ms = max(0.0, wind_mph) * MPH_TO_MS
+        active_pts = np.argwhere(self.state == self.STATE_ACTIVE)
+
+        # 1) Albini (1979) / Manzello lofted firebrand spotting driven by Byram fireline intensity
+        if self.enable_spotting and wind_mph > 45.0 and len(active_pts) > 0:
+            n_spawn = min(14, max(1, len(active_pts) // 16))
             picks = active_pts[self.rng.choice(len(active_pts), size=n_spawn, replace=False)]
             for r, c in picks:
-                if self.rng.random() < 0.55:
+                ib = float(self.byram_kw_m[r, c])
+                if ib > 800.0 and self.rng.random() < 0.50:
+                    max_z = float(np.clip(4.2 * (ib ** 0.36), 30.0, 240.0))
                     self.embers.append(
                         EmberParticle(
                             r=float(r),
                             c=float(c),
-                            z_m=float(self.terrain.elevation_m[r, c] + 25.0),
-                            vr=wr * (wind_ms * 0.09) + float(self.rng.normal(0, 0.25)),
-                            vc=wc * (wind_ms * 0.09) + float(self.rng.normal(0, 0.25)),
-                            vz_ms=float(self.rng.uniform(4.5, 9.0)),
+                            z_m=float(self.terrain.elevation_m[r, c] + 12.0),
+                            vr_ms=wr * wind_ms * 0.45 + float(self.rng.normal(0.0, 1.2)),
+                            vc_ms=wc * wind_ms * 0.45 + float(self.rng.normal(0.0, 1.2)),
+                            vz_ms=float(self.rng.uniform(5.0, 9.0)),
+                            max_z_m=float(self.terrain.elevation_m[r, c] + max_z),
+                            vt_ms=float(self.rng.uniform(2.5, 4.0)),
                             heat_k=960.0,
                         )
                     )
 
-        # 2) Advect embers in 3D & ignite unburned landing fuel.
         kept_embers: List[EmberParticle] = []
+        n_ember_sub = 10
+        dt_emb = self.dt_sec / float(n_ember_sub)
         for emb in self.embers:
-            emb.r += emb.vr
-            emb.c += emb.vc
-            emb.vz_ms -= 0.45  # Buoyancy decay -> gravity settling
-            emb.z_m += emb.vz_ms * 12.0
-            ri, ci = int(round(emb.r)), int(round(emb.c))
-            if not (0 <= ri < self.n and 0 <= ci < self.n):
-                continue
-            ground_z = float(self.terrain.elevation_m[ri, ci])
-            if emb.z_m <= ground_z:
-                # Landed! Check if unburned fuel exists (firebreak trench has fuel=0).
-                if (
-                    self.state[ri, ci] in (self.STATE_UNBURNED, self.STATE_PREHEATING)
-                    and self.fuel[ri, ci] > 0.25
-                    and not self.firebreak_mask[ri, ci]
-                ):
-                    self.temp_k[ri, ci] = max(self.temp_k[ri, ci], 630.0)
-                    self.state[ri, ci] = self.STATE_ACTIVE
-                    self.burned_mask[ri, ci] = True
-            else:
+            landed = False
+            out_of_bounds = False
+            for _ in range(n_ember_sub):
+                emb.r += (emb.vr_ms * dt_emb) / self.dx
+                emb.c += (emb.vc_ms * dt_emb) / self.dx
+                if emb.z_m >= emb.max_z_m and emb.vz_ms > 0.0:
+                    emb.vz_ms = -emb.vt_ms
+                elif emb.vz_ms > -emb.vt_ms:
+                    emb.vz_ms = max(-emb.vt_ms, emb.vz_ms - 0.35 * dt_emb)
+                emb.z_m = min(emb.max_z_m, emb.z_m + emb.vz_ms * dt_emb)
+
+                ri, ci = int(round(emb.r)), int(round(emb.c))
+                if not (0 <= ri < self.n and 0 <= ci < self.n):
+                    out_of_bounds = True
+                    break
+                ground_z = float(self.terrain.elevation_m[ri, ci])
+                if emb.z_m <= ground_z and emb.vz_ms < 0.0:
+                    landed = True
+                    if (
+                        self.state[ri, ci] in (self.STATE_UNBURNED, self.STATE_PREHEATING)
+                        and self.fuel[ri, ci] > 0.20
+                        and self.terrain.moisture[ri, ci] < self.fuel_model.mx_extinction
+                        and not self.firebreak_mask[ri, ci]
+                    ):
+                        spot_r_m = emb.r * self.dx
+                        spot_c_m = emb.c * self.dx
+                        dist_spot = np.hypot(self._rr_m - spot_r_m, self._cc_m - spot_c_m)
+                        self.phi = np.minimum(self.phi, dist_spot - 0.65 * self.dx).astype(np.float32)
+                        self.burned_mask = self.phi <= 0.0
+                        self.temp_k[ri, ci] = max(self.temp_k[ri, ci], 680.0)
+                        self.state[ri, ci] = self.STATE_ACTIVE
+                    break
+            if not landed and not out_of_bounds:
                 kept_embers.append(emb)
         self.embers = kept_embers[-120:]
 
-        # 3) Spawn & advect 3D buoyant smoke parcels.
+        # 2) Buoyant 3D smoke plume parcels
         if len(active_pts) > 0:
             n_sm = min(18, max(2, len(active_pts) // 12))
             picks = active_pts[self.rng.choice(len(active_pts), size=n_sm, replace=False)]
             for r, c in picks:
                 self.smoke_parcels.append(
                     SmokeParcel(
-                        r=float(r + self.rng.normal(0, 0.5)),
-                        c=float(c + self.rng.normal(0, 0.5)),
+                        r=float(r + self.rng.normal(0.0, 0.4)),
+                        c=float(c + self.rng.normal(0.0, 0.4)),
                         z_m=float(self.terrain.elevation_m[r, c] + 45.0),
                     )
                 )
         kept_smoke: List[SmokeParcel] = []
         for sp in self.smoke_parcels:
-            sp.r += wr * (0.45 + 0.022 * wind_mph) + float(self.rng.normal(0, 0.25))
-            sp.c += wc * (0.45 + 0.022 * wind_mph) + float(self.rng.normal(0, 0.25))
+            sp.r += wr * (0.40 + 0.020 * wind_mph) + float(self.rng.normal(0.0, 0.25))
+            sp.c += wc * (0.40 + 0.020 * wind_mph) + float(self.rng.normal(0.0, 0.25))
             sp.z_m += 24.0
             sp.age += 1
             if sp.age < 16 and 0 <= sp.r < self.n and 0 <= sp.c < self.n:
@@ -283,66 +649,54 @@ class ContinuousWildfirePhysics:
         self._advance_bulldozers()
         wind_mph, wr, wc = self.wind_schedule(self.step_idx)
 
-        # Anisotropic Rothermel surface thermal flux from active flame cells.
-        active = self.state == self.STATE_ACTIVE
-        flame_power = np.where(active, np.clip((self.temp_k - 520.0) / 550.0, 0.0, 1.3), 0.0)
-
-        wind_factor = 0.55 + 1.45 * ((wind_mph / 40.0) ** 1.25)
-        flux = np.zeros((self.n, self.n), dtype=np.float32)
-
-        for dr in (-1, 0, 1):
-            for dc in (-1, 0, 1):
-                if dr == 0 and dc == 0:
-                    continue
-                dist = float(np.hypot(dr, dc))
-                ur, uc = dr / dist, dc / dist
-                align = max(0.0, ur * wr + uc * wc)
-
-                src_power = np.roll(flame_power, shift=(dr, dc), axis=(0, 1))
-                src_elev = np.roll(self.terrain.elevation_m, shift=(dr, dc), axis=(0, 1))
-                if dr > 0:
-                    src_power[:dr, :] = 0.0
-                elif dr < 0:
-                    src_power[dr:, :] = 0.0
-                if dc > 0:
-                    src_power[:, :dc] = 0.0
-                elif dc < 0:
-                    src_power[:, dc:] = 0.0
-
-                slope_tan = np.clip((self.terrain.elevation_m - src_elev) / (self.terrain.cell_size_m * dist), 0.0, 1.2)
-                phi_slope = 1.0 + 2.4 * (slope_tan ** 1.35)
-                phi_wind = 0.35 + wind_factor * (align ** 1.3)
-                flux += (src_power * phi_wind * phi_slope) / dist
-
-        # Firebreak trenches physically block conductive/surface radiative preheating.
-        can_heat = (~self.firebreak_mask) & (self.fuel > 0.05) & (
-            (self.state == self.STATE_UNBURNED) | (self.state == self.STATE_PREHEATING)
+        fields = compute_rothermel_fields(
+            fuel_kg_m2=self.initial_fuel,
+            moisture=self.terrain.moisture,
+            slope_r=self.terrain.slope_r,
+            slope_c=self.terrain.slope_c,
+            fuel_model=self.fuel_model,
+            wind_20ft_mph=wind_mph,
+            wind_ur=wr,
+            wind_uc=wc,
         )
-        heat_gain = np.where(can_heat, flux * (195.0 / (0.6 + 4.0 * self.terrain.moisture)), 0.0)
-        self.temp_k = np.where(can_heat, self.temp_k + heat_gain - 14.0, self.temp_k)
-        self.temp_k = np.clip(self.temp_k, self.ambient_k, 1180.0)
+        self.ros_m_min = fields["ros_head_m_min"]
+        self.byram_kw_m = fields["byram_kw_m"]
+        self.reaction_intensity_kw_m2 = fields["ir_kw_m2"]
 
-        # State transitions: Unburned -> Preheating -> ActiveFlame -> Smoldering -> Charred.
-        newly_preheat = (self.state == self.STATE_UNBURNED) & (self.temp_k > 345.0)
-        self.state[newly_preheat] = self.STATE_PREHEATING
+        self._step_level_set(fields)
 
-        newly_ignited = (
-            ((self.state == self.STATE_UNBURNED) | (self.state == self.STATE_PREHEATING))
-            & (self.temp_k >= self.ignition_k)
+        # Synchronize discrete physical masks & thermal/fuel states from continuous phi
+        newly_burned = (self.phi <= 0.0) & (~self.burned_mask) & (~self.firebreak_mask) & (self.fuel > 0.05)
+        self.burned_mask |= newly_burned
+        self.state[newly_burned] = self.STATE_ACTIVE
+        self.temp_k[newly_burned] = np.maximum(self.temp_k[newly_burned], 920.0)
+
+        # Narrow radiative/convective preheating halo ahead of active front (0 < phi < 0.75*dx)
+        preheat_zone = (
+            (self.phi > 0.0)
+            & (self.phi < 0.75 * self.dx)
+            & (self.state == self.STATE_UNBURNED)
             & (~self.firebreak_mask)
+            & (self.ros_m_min > 1e-3)
         )
-        self.state[newly_ignited] = self.STATE_ACTIVE
-        self.temp_k[newly_ignited] = np.maximum(self.temp_k[newly_ignited], 920.0)
-        self.burned_mask |= newly_ignited
+        self.state[preheat_zone] = self.STATE_PREHEATING
+        self.temp_k[preheat_zone] = np.maximum(self.temp_k[preheat_zone], 430.0)
 
-        # Active burning consumes fuel and radiates peak temperature.
+        # Active burning consumes fuel over physical burnout duration (flaming front + coarse woody burnout)
         still_active = self.state == self.STATE_ACTIVE
-        burn_rate = np.where(still_active, 0.34 + 0.002 * wind_mph, 0.0)
-        self.fuel = np.maximum(0.0, self.fuel - burn_rate)
-        self.hrr_mw = np.where(still_active, burn_rate * 18.5, 0.0)
-        self.temp_k = np.where(still_active & (self.fuel > 0.15), np.maximum(self.temp_k, 860.0 + 180.0 * (self.fuel / 2.8)), self.temp_k)
+        res_min = float(fields["residence_min"][0, 0])
+        burnout_min = max(4.5, res_min * 15.0)
+        frac_burn = min(0.65, self.dt_min / burnout_min)
+        burn_amt = np.where(still_active, self.initial_fuel * frac_burn, 0.0)
+        self.fuel = np.maximum(0.0, self.fuel - burn_amt)
+        self.hrr_mw = np.where(still_active, self.reaction_intensity_kw_m2 * (self.dx ** 2) / 1000.0, 0.0)
+        self.temp_k = np.where(
+            still_active & (self.fuel > 0.12),
+            np.maximum(self.temp_k, 860.0 + 180.0 * np.clip(self.fuel / 3.0, 0.0, 1.0)),
+            self.temp_k,
+        )
 
-        to_smolder = still_active & (self.fuel <= 0.15)
+        to_smolder = still_active & (self.fuel <= 0.12)
         self.state[to_smolder] = self.STATE_SMOLDERING
 
         smoldering = self.state == self.STATE_SMOLDERING
@@ -366,7 +720,6 @@ class ContinuousWildfirePhysics:
         smoke_grid = binary_dilation(smoke_grid, iterations=2)
         self.last_smoke_pct = float(smoke_grid.mean() * 100.0)
 
-        # Surprise spikes sharply upon Santa Ana wind surge (t=45 min) & active spot ignitions.
         innov = float(np.mean(np.abs(self.last_goes_8x8 - prev_goes)) * 22.0)
         wind_shock = 1.15 if 45.0 <= self.step_idx * self.dt_min <= 60.0 else 0.0
         self.last_surprise_st = float(np.clip(0.35 + innov + wind_shock, 0.1, 4.5))
@@ -379,7 +732,7 @@ class ContinuousWildfirePhysics:
     def get_metrics(self, wind_mph: Optional[float] = None) -> Dict[str, float]:
         if wind_mph is None:
             wind_mph, _, _ = self.wind_schedule(max(0, self.step_idx - 1))
-        cell_area_km2 = (self.terrain.cell_size_m / 1000.0) ** 2
+        cell_area_km2 = (self.dx / 1000.0) ** 2
         burned_km2 = float(self.burned_mask.sum() * cell_area_km2)
         wui_loss = float((self.burned_mask * self.terrain.wui_value).sum() * 100.0)
         fb_prog = float(np.mean([c.progress_pct for c in self.crews])) if self.crews else 0.0
@@ -393,4 +746,6 @@ class ContinuousWildfirePhysics:
             "active_embers": float(len(self.embers)),
             "surprise_st": float(self.last_surprise_st),
             "smoke_occlusion_pct": float(self.last_smoke_pct),
+            "max_ros_m_min": float(self.ros_m_min.max()),
+            "max_byram_kw_m": float(self.byram_kw_m.max()),
         }
