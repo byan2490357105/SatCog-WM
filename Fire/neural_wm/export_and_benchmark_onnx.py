@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import os
 import time
 import numpy as np
@@ -40,13 +41,19 @@ def main() -> None:
     wind_vec = torch.tensor([[0.85, 0.72, -0.69]], dtype=torch.float32)
 
     fp32_path = os.path.join(args.out_dir, "satfire_wm_fp32.onnx")
+    export_kwargs = {
+        "input_names": ["h_prev", "mu_prior_prev", "logvar_prior_prev", "static_ctx", "goes_obs", "smoke_mask", "action_eff", "wind_vec"],
+        "output_names": ["h_next", "mu_prior_next", "logvar_prior_next", "active_prob", "burned_prob", "goes_pred", "surprise"],
+        "opset_version": 17,
+    }
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        export_kwargs["dynamo"] = False
+
     torch.onnx.export(
         wrapper,
         (h_prev, mu_p, lv_p, static_ctx, goes_obs, smoke_mask, action_eff, wind_vec),
         fp32_path,
-        input_names=["h_prev", "mu_prior_prev", "logvar_prior_prev", "static_ctx", "goes_obs", "smoke_mask", "action_eff", "wind_vec"],
-        output_names=["h_next", "mu_prior_next", "logvar_prior_next", "active_prob", "burned_prob", "goes_pred", "surprise"],
-        opset_version=17,
+        **export_kwargs,
     )
     fp32_mb = os.path.getsize(fp32_path) / (1024.0 * 1024.0)
     print(f"Exported FP32 ONNX: {fp32_path} ({fp32_mb:.2f} MB | Params: {wm.count_parameters():,})")
