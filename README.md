@@ -1,10 +1,10 @@
 # SatCog-WM: On-Orbit Dual-Brain Satellite World Model Suite
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/YOUR_USERNAME/SatCog-WM/blob/main/Fire/SatFire_WM_Colab_3D_Demo.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/byan2490357105/SatCog-WM/blob/main/Fire/SatFire_WM_Colab_3D_Demo.ipynb)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 
-> **Note:** Replace `YOUR_USERNAME/SatCog-WM` in the Colab badge above (and in `Fire/SatFire_WM_Colab_3D_Demo.ipynb`) with your GitHub username/repository name after pushing.
+> **Note:** Replace `byan2490357105/SatCog-WM` in the Colab badge above (and in `Fire/SatFire_WM_Colab_3D_Demo.ipynb`) with your GitHub username/repository name after pushing.
 
 **Cognition as Compression, On-Orbit Intervention Decision.**
 
