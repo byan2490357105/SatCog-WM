@@ -4,8 +4,6 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 
-> **Note:** Replace `byan2490357105/SatCog-WM` in the Colab badge above (and in `Fire/SatFire_WM_Colab_3D_Demo.ipynb`) with your GitHub username/repository name after pushing.
-
 **Cognition as Compression, On-Orbit Intervention Decision.**
 
 **SatCog-WM** is an open-source multi-hazard research suite for **on-board satellite cognitive world models**. Instead of downlinking hundreds of megabytes of raw imagery to ground stations and waiting hours for human/cloud reaction, each satellite agent runs a **dual-brain cognitive loop** in orbit:
