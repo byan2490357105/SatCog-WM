@@ -1,0 +1,400 @@
+{
+  "scenario": "2024 Noto Peninsula Mw 7.6 Earthquake Cascade (48h)",
+  "strategies": {
+    "no_intervention": {
+      "step": 16.0,
+      "time_hr": 48.0,
+      "pga_g": 0.09000000000000001,
+      "rain_mmh": 8.0,
+      "snowfall": 0.2,
+      "fs_r249": 0.55,
+      "fs_detour": 1.5030942941422598,
+      "lake_level_m": 25.0,
+      "dam_breached": 1.0,
+      "spillway_completed": 0.0,
+      "route249_open": 0.0,
+      "inland_detour_open": 0.0,
+      "isolated_rescued_pct": 0.0,
+      "crew_trapped_events": 0.0,
+      "composite_protection_pct": 10.0
+    },
+    "ground_greedy_route249": {
+      "step": 16.0,
+      "time_hr": 48.0,
+      "pga_g": 0.09000000000000001,
+      "rain_mmh": 8.0,
+      "snowfall": 0.2,
+      "fs_r249": 0.55,
+      "fs_detour": 1.5030942941422598,
+      "lake_level_m": 21.68799999999998,
+      "dam_breached": 1.0,
+      "spillway_completed": 1.0,
+      "route249_open": 0.0,
+      "inland_detour_open": 0.0,
+      "isolated_rescued_pct": 0.0,
+      "crew_trapped_events": 1.0,
+      "composite_protection_pct": 0.0,
+      "downlink_mb": 352.0
+    },
+    "satslide_wm_dual_brain": {
+      "step": 16.0,
+      "time_hr": 48.0,
+      "pga_g": 0.09000000000000001,
+      "rain_mmh": 8.0,
+      "snowfall": 0.2,
+      "fs_r249": 0.55,
+      "fs_detour": 1.5030942941422598,
+      "lake_level_m": 19.22799999999998,
+      "dam_breached": 0.0,
+      "spillway_completed": 1.0,
+      "route249_open": 0.0,
+      "inland_detour_open": 1.0,
+      "isolated_rescued_pct": 100.0,
+      "crew_trapped_events": 0.0,
+      "composite_protection_pct": 100.0,
+      "sys1_params_m": 42.8,
+      "sys1_vram_mb": 96.0,
+      "sys2_vram_gb": 1.85,
+      "sys2_wakeups": 4.0,
+      "sys2_duty_cycle_pct": 25.0,
+      "raw_stream_mb": 352.0,
+      "tactical_downlink_kb": 3.2236328125,
+      "downlink_compression_pct": 99.99910565939817,
+      "avg_power_w": 8.601604166666666,
+      "avg_sys1_ms": 1.0,
+      "avg_sys2_ms": 5130.434782608695
+    }
+  },
+  "step_logs": [
+    {
+      "step": 0,
+      "time_hr": 0,
+      "pga_g": 0.06,
+      "snowfall": 0.15,
+      "raw_coherence_drop": 0.125,
+      "snow_filtered_decorr": 0.021,
+      "est_fs_r249": 1.23,
+      "est_lake_m": 13.83,
+      "surprise_score": 0.051,
+      "woke_system2": true,
+      "trigger_reason": "POST_QUAKE_INITIAL_TRIAGE",
+      "downlink_bytes": 822
+    },
+    {
+      "step": 1,
+      "time_hr": 3,
+      "pga_g": 0.07,
+      "snowfall": 0.15,
+      "raw_coherence_drop": 0.152,
+      "snow_filtered_decorr": 0.027,
+      "est_fs_r249": 1.15,
+      "est_lake_m": 14.22,
+      "surprise_score": 0.303,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 2,
+      "time_hr": 6,
+      "pga_g": 0.06,
+      "snowfall": 0.65,
+      "raw_coherence_drop": 0.499,
+      "snow_filtered_decorr": 0.0,
+      "est_fs_r249": 1.05,
+      "est_lake_m": 15.41,
+      "surprise_score": 0.523,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 3,
+      "time_hr": 9,
+      "pga_g": 0.07,
+      "snowfall": 0.65,
+      "raw_coherence_drop": 0.419,
+      "snow_filtered_decorr": 0.0,
+      "est_fs_r249": 1.04,
+      "est_lake_m": 15.89,
+      "surprise_score": 0.322,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 4,
+      "time_hr": 12,
+      "pga_g": 0.06,
+      "snowfall": 0.15,
+      "raw_coherence_drop": 0.144,
+      "snow_filtered_decorr": 0.112,
+      "est_fs_r249": 0.97,
+      "est_lake_m": 16.1,
+      "surprise_score": 0.507,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 5,
+      "time_hr": 15,
+      "pga_g": 0.34,
+      "snowfall": 0.2,
+      "raw_coherence_drop": 0.307,
+      "snow_filtered_decorr": 0.307,
+      "est_fs_r249": 0.91,
+      "est_lake_m": 17.05,
+      "surprise_score": 2.14,
+      "woke_system2": true,
+      "trigger_reason": "MAJOR_AFTERSHOCK_AND_CREEP_SURPRISE",
+      "downlink_bytes": 825
+    },
+    {
+      "step": 6,
+      "time_hr": 18,
+      "pga_g": 0.24,
+      "snowfall": 0.2,
+      "raw_coherence_drop": 0.368,
+      "snow_filtered_decorr": 0.368,
+      "est_fs_r249": 0.77,
+      "est_lake_m": 18.34,
+      "surprise_score": 2.95,
+      "woke_system2": true,
+      "trigger_reason": "MAJOR_AFTERSHOCK_AND_CREEP_SURPRISE",
+      "downlink_bytes": 828
+    },
+    {
+      "step": 7,
+      "time_hr": 21,
+      "pga_g": 0.07,
+      "snowfall": 0.2,
+      "raw_coherence_drop": 0.25,
+      "snow_filtered_decorr": 0.178,
+      "est_fs_r249": 0.65,
+      "est_lake_m": 18.92,
+      "surprise_score": 1.474,
+      "woke_system2": true,
+      "trigger_reason": "INSAR_CREEP_OR_LAKE_SURPRISE",
+      "downlink_bytes": 826
+    },
+    {
+      "step": 8,
+      "time_hr": 24,
+      "pga_g": 0.07,
+      "snowfall": 0.2,
+      "raw_coherence_drop": 0.213,
+      "snow_filtered_decorr": 0.09,
+      "est_fs_r249": 0.6,
+      "est_lake_m": 19.04,
+      "surprise_score": 0.522,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 9,
+      "time_hr": 27,
+      "pga_g": 0.09,
+      "snowfall": 0.72,
+      "raw_coherence_drop": 0.534,
+      "snow_filtered_decorr": 0.0,
+      "est_fs_r249": 0.58,
+      "est_lake_m": 19.16,
+      "surprise_score": 0.248,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 10,
+      "time_hr": 30,
+      "pga_g": 0.07,
+      "snowfall": 0.72,
+      "raw_coherence_drop": 0.536,
+      "snow_filtered_decorr": 0.016,
+      "est_fs_r249": 0.58,
+      "est_lake_m": 19.08,
+      "surprise_score": 0.067,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 11,
+      "time_hr": 33,
+      "pga_g": 0.07,
+      "snowfall": 0.2,
+      "raw_coherence_drop": 0.091,
+      "snow_filtered_decorr": 0.024,
+      "est_fs_r249": 0.58,
+      "est_lake_m": 19.03,
+      "surprise_score": 0.134,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 12,
+      "time_hr": 36,
+      "pga_g": 0.09,
+      "snowfall": 0.2,
+      "raw_coherence_drop": 0.155,
+      "snow_filtered_decorr": 0.06,
+      "est_fs_r249": 0.58,
+      "est_lake_m": 18.79,
+      "surprise_score": 0.145,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 13,
+      "time_hr": 39,
+      "pga_g": 0.07,
+      "snowfall": 0.72,
+      "raw_coherence_drop": 0.545,
+      "snow_filtered_decorr": 0.049,
+      "est_fs_r249": 0.58,
+      "est_lake_m": 18.72,
+      "surprise_score": 0.224,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 14,
+      "time_hr": 42,
+      "pga_g": 0.07,
+      "snowfall": 0.2,
+      "raw_coherence_drop": 0.109,
+      "snow_filtered_decorr": 0.023,
+      "est_fs_r249": 0.58,
+      "est_lake_m": 19.01,
+      "surprise_score": 0.193,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 15,
+      "time_hr": 45,
+      "pga_g": 0.09,
+      "snowfall": 0.2,
+      "raw_coherence_drop": 0.147,
+      "snow_filtered_decorr": 0.047,
+      "est_fs_r249": 0.58,
+      "est_lake_m": 19.18,
+      "surprise_score": 0.119,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    }
+  ],
+  "tactical_downlink_packets": [
+    {
+      "packet_type": "SATSLIDE_TACTICAL_ALERT_V1",
+      "step": 0,
+      "time_hr": 0,
+      "trigger_reason": "POST_QUAKE_INITIAL_TRIAGE",
+      "snow_filtered_surprise_St": 0.051,
+      "latent_geotech_state": {
+        "est_fs_route249_slope": 1.23,
+        "est_fs_inland_detour": 1.72,
+        "est_barrier_lake_m": 13.83,
+        "breach_threshold_m": 21.5
+      },
+      "phased_engineering_dispatch": {
+        "plan_name": "Detour_Only_No_Spillway",
+        "phase1_task": "CLEAR_INLAND_DETOUR",
+        "phase2_task": "NONE",
+        "no_go_hazard_corridor": "NATIONAL_ROUTE_249_COASTAL_CLIFF"
+      },
+      "counterfactual_metrics": {
+        "expected_protection_pct": 100.0,
+        "dam_breach_risk_pct": 0.0,
+        "crew_collapse_trap_risk_pct": 0.0
+      },
+      "causal_rationale": "Selected 'Detour_Only_No_Spillway' (protection=100.0%, breach_risk=0.0%, trap_risk=0.0%). Rejected 'Greedy_Route249_Then_Spillway' due to 100% aftershock trap & 0% dam breach risk.",
+      "payload_bytes": 822
+    },
+    {
+      "packet_type": "SATSLIDE_TACTICAL_ALERT_V1",
+      "step": 5,
+      "time_hr": 15,
+      "trigger_reason": "MAJOR_AFTERSHOCK_AND_CREEP_SURPRISE",
+      "snow_filtered_surprise_St": 2.14,
+      "latent_geotech_state": {
+        "est_fs_route249_slope": 0.91,
+        "est_fs_inland_detour": 1.6,
+        "est_barrier_lake_m": 17.05,
+        "breach_threshold_m": 21.5
+      },
+      "phased_engineering_dispatch": {
+        "plan_name": "Spillway_Only_No_Road",
+        "phase1_task": "EXCAVATE_SPILLWAY",
+        "phase2_task": "NONE",
+        "no_go_hazard_corridor": "NATIONAL_ROUTE_249_COASTAL_CLIFF"
+      },
+      "counterfactual_metrics": {
+        "expected_protection_pct": 100.0,
+        "dam_breach_risk_pct": 0.0,
+        "crew_collapse_trap_risk_pct": 0.0
+      },
+      "causal_rationale": "Selected 'Spillway_Only_No_Road' (protection=100.0%, breach_risk=0.0%, trap_risk=0.0%). Rejected 'Greedy_Route249_Then_Spillway' due to 100% aftershock trap & 0% dam breach risk.",
+      "payload_bytes": 825
+    },
+    {
+      "packet_type": "SATSLIDE_TACTICAL_ALERT_V1",
+      "step": 6,
+      "time_hr": 18,
+      "trigger_reason": "MAJOR_AFTERSHOCK_AND_CREEP_SURPRISE",
+      "snow_filtered_surprise_St": 2.95,
+      "latent_geotech_state": {
+        "est_fs_route249_slope": 0.77,
+        "est_fs_inland_detour": 1.62,
+        "est_barrier_lake_m": 18.34,
+        "breach_threshold_m": 21.5
+      },
+      "phased_engineering_dispatch": {
+        "plan_name": "Spillway_Only_No_Road",
+        "phase1_task": "EXCAVATE_SPILLWAY",
+        "phase2_task": "NONE",
+        "no_go_hazard_corridor": "NATIONAL_ROUTE_249_COASTAL_CLIFF"
+      },
+      "counterfactual_metrics": {
+        "expected_protection_pct": 100.0,
+        "dam_breach_risk_pct": 0.0,
+        "crew_collapse_trap_risk_pct": 0.0
+      },
+      "causal_rationale": "Selected 'Spillway_Only_No_Road' (protection=100.0%, breach_risk=0.0%, trap_risk=0.0%). Rejected 'Greedy_Route249_Then_Spillway' due to 100% aftershock trap & 100% dam breach risk.",
+      "payload_bytes": 828
+    },
+    {
+      "packet_type": "SATSLIDE_TACTICAL_ALERT_V1",
+      "step": 7,
+      "time_hr": 21,
+      "trigger_reason": "INSAR_CREEP_OR_LAKE_SURPRISE",
+      "snow_filtered_surprise_St": 1.474,
+      "latent_geotech_state": {
+        "est_fs_route249_slope": 0.65,
+        "est_fs_inland_detour": 1.62,
+        "est_barrier_lake_m": 18.92,
+        "breach_threshold_m": 21.5
+      },
+      "phased_engineering_dispatch": {
+        "plan_name": "Detour_Only_No_Spillway",
+        "phase1_task": "CLEAR_INLAND_DETOUR",
+        "phase2_task": "NONE",
+        "no_go_hazard_corridor": "NATIONAL_ROUTE_249_COASTAL_CLIFF"
+      },
+      "counterfactual_metrics": {
+        "expected_protection_pct": 100.0,
+        "dam_breach_risk_pct": 0.0,
+        "crew_collapse_trap_risk_pct": 0.0
+      },
+      "causal_rationale": "Selected 'Detour_Only_No_Spillway' (protection=100.0%, breach_risk=0.0%, trap_risk=0.0%). Rejected 'Greedy_Route249_Then_Spillway' due to 100% aftershock trap & 0% dam breach risk.",
+      "payload_bytes": 826
+    }
+  ]
+}

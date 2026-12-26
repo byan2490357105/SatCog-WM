@@ -1,0 +1,30 @@
+# Fire/physics_sim: 3D Continuous-Physics Wildfire & Bulldozer Simulator
+
+本目录为 `Fire/` 的 **3D 连续物理仿真与数据集引擎**，支持在 **Linux 云端 GPU 服务器** 上以类似机器人 **RViz** 的现代 3D 视口（**Rerun**）实时交互演示山火发生、Rothermel 各向异性热蔓延、3D 飞火粒子、飘动浓烟、推土机沿线动态建造防火带，以及星上 `2 km` GOES 退化视角与世界模型惊奇度曲线。
+
+## 文件说明
+
+- `rothermel_solver.py`：连续物理核（温度预热 $\to$ 575 K 点燃 $\to$ 燃料消耗 $\to$ 阴燃焦黑、Rothermel 风坡各向异性热通量、3D 拉格朗日飞火火星与浓烟粒子、两支推土机队逐格开挖防火带）。
+- `rerun_visualizer.py`：云端 RViz 风格 **Rerun 3D 多视口流式演示端**（3D 山体网格、推土机、3D 火星/浓烟、GOES 2km 热视图、实时遥测曲线）。
+- `render_3d_video.py`：无需 Rerun 即可直接运行的 **3D 透视高清 MP4 视频与 6 帧关键帧故事板渲染器**（使用 `matplotlib` + `ffmpeg`）。
+- `dataset_bridge.py`：支持加载真实 **WildfireSpreadTS** 地形底图，并直接导出与 `Fire/neural_wm/` 完全兼容的 `.npz` 训练数据集。
+
+## 云端 Linux GPU 服务器快速运行（Rerun 3D RViz 模式）
+
+```bash
+cd Fire/physics_sim
+pip install -r requirements_cloud.txt
+
+# 方式 A：在云端录制便携式 3D 回放文件，下载到本地用 Rerun Viewer 打开旋转 3D 视角
+python rerun_visualizer.py --mode save --out outputs/palisades_3d.rrd --steps 72
+
+# 方式 B：通过 SSH 端口转发实时连接云端 3D 视口 (默认 gRPC 端口 9876)
+python rerun_visualizer.py --mode serve --steps 72
+```
+
+## 本机 / 无头服务器一键导出高清 3D 视频与数据集
+
+```powershell
+python render_3d_video.py
+python dataset_bridge.py --export-sample outputs/simcf_physics_sample.npz --episodes 4
+```

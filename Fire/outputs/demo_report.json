@@ -1,0 +1,340 @@
+{
+  "scenario": "2025 Southern California Santa Ana Wildfire Outbreak (16km x 16km, 4h)",
+  "strategies": {
+    "no_intervention": {
+      "step": 16.0,
+      "wind_mph": 89.64847394096702,
+      "burned_area_km2": 78.5625,
+      "wui_loss_pct": 15.427220509799856,
+      "protected_wui_pct": 84.57277949020015,
+      "firebreak_held_ratio": 1.0,
+      "breach_events": 0.0
+    },
+    "ground_latency_heuristic": {
+      "step": 16.0,
+      "wind_mph": 89.64847394096702,
+      "burned_area_km2": 74.375,
+      "wui_loss_pct": 7.9073445972847125,
+      "protected_wui_pct": 92.09265540271528,
+      "firebreak_held_ratio": 0.84,
+      "breach_events": 5.0,
+      "downlink_mb": 210.0
+    },
+    "satfire_wm_dual_brain": {
+      "step": 16.0,
+      "wind_mph": 89.64847394096702,
+      "burned_area_km2": 71.9375,
+      "wui_loss_pct": 2.2892537699975506,
+      "protected_wui_pct": 97.71074623000246,
+      "firebreak_held_ratio": 0.9859154929577465,
+      "breach_events": 4.0,
+      "sys1_params_m": 38.4,
+      "sys1_vram_mb": 95.0,
+      "sys2_vram_gb": 1.85,
+      "sys2_wakeups": 4.0,
+      "sys2_duty_cycle_pct": 25.0,
+      "raw_stream_mb": 210.0,
+      "tactical_downlink_kb": 2.56640625,
+      "downlink_compression_pct": 99.99880654471262,
+      "avg_power_w": 8.517222222222221,
+      "avg_sys1_ms": 42.091716576130196,
+      "avg_sys2_ms": 4782.608695652174
+    }
+  },
+  "step_logs": [
+    {
+      "step": 0,
+      "true_wind_mph": 35.0,
+      "est_wind_mph": 35.0,
+      "surprise_score": 1.217,
+      "smoke_occlusion_pct": 2.3,
+      "woke_system2": true,
+      "trigger_reason": "INITIAL_IGNITION_DETECTED",
+      "downlink_bytes": 662
+    },
+    {
+      "step": 1,
+      "true_wind_mph": 35.0,
+      "est_wind_mph": 35.0,
+      "surprise_score": 1.305,
+      "smoke_occlusion_pct": 2.5,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 2,
+      "true_wind_mph": 35.0,
+      "est_wind_mph": 35.0,
+      "surprise_score": 0.734,
+      "smoke_occlusion_pct": 3.5,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 3,
+      "true_wind_mph": 35.0,
+      "est_wind_mph": 35.0,
+      "surprise_score": 0.999,
+      "smoke_occlusion_pct": 4.2,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 4,
+      "true_wind_mph": 35.0,
+      "est_wind_mph": 35.0,
+      "surprise_score": 0.672,
+      "smoke_occlusion_pct": 5.4,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 5,
+      "true_wind_mph": 88.6,
+      "est_wind_mph": 35.0,
+      "surprise_score": 0.596,
+      "smoke_occlusion_pct": 7.1,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 6,
+      "true_wind_mph": 86.2,
+      "est_wind_mph": 35.0,
+      "surprise_score": 0.536,
+      "smoke_occlusion_pct": 9.4,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 7,
+      "true_wind_mph": 84.5,
+      "est_wind_mph": 35.0,
+      "surprise_score": 1.376,
+      "smoke_occlusion_pct": 11.8,
+      "woke_system2": true,
+      "trigger_reason": "PREDICTIVE_CODING_SURPRISE_SPIKE",
+      "downlink_bytes": 662
+    },
+    {
+      "step": 8,
+      "true_wind_mph": 84.0,
+      "est_wind_mph": 35.0,
+      "surprise_score": 1.147,
+      "smoke_occlusion_pct": 15.2,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 9,
+      "true_wind_mph": 84.9,
+      "est_wind_mph": 35.0,
+      "surprise_score": 0.755,
+      "smoke_occlusion_pct": 18.6,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 10,
+      "true_wind_mph": 86.9,
+      "est_wind_mph": 35.0,
+      "surprise_score": 0.568,
+      "smoke_occlusion_pct": 22.1,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 11,
+      "true_wind_mph": 89.2,
+      "est_wind_mph": 35.0,
+      "surprise_score": 0.993,
+      "smoke_occlusion_pct": 25.2,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 12,
+      "true_wind_mph": 91.2,
+      "est_wind_mph": 35.0,
+      "surprise_score": 0.709,
+      "smoke_occlusion_pct": 27.6,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 13,
+      "true_wind_mph": 92.0,
+      "est_wind_mph": 35.0,
+      "surprise_score": 1.414,
+      "smoke_occlusion_pct": 28.9,
+      "woke_system2": true,
+      "trigger_reason": "PREDICTIVE_CODING_SURPRISE_SPIKE",
+      "downlink_bytes": 658
+    },
+    {
+      "step": 14,
+      "true_wind_mph": 91.4,
+      "est_wind_mph": 35.0,
+      "surprise_score": 1.398,
+      "smoke_occlusion_pct": 30.3,
+      "woke_system2": true,
+      "trigger_reason": "PREDICTIVE_CODING_SURPRISE_SPIKE",
+      "downlink_bytes": 646
+    },
+    {
+      "step": 15,
+      "true_wind_mph": 89.6,
+      "est_wind_mph": 35.0,
+      "surprise_score": 1.081,
+      "smoke_occlusion_pct": 31.8,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    }
+  ],
+  "tactical_downlink_packets": [
+    {
+      "packet_type": "SATFIRE_TACTICAL_ALERT_V1",
+      "step": 0,
+      "time_min": 0,
+      "trigger_reason": "INITIAL_IGNITION_DETECTED",
+      "cognitive_surprise_St": 1.217,
+      "est_wind_mph": 35.0,
+      "smoke_occlusion_pct": 2.3,
+      "recommended_firebreak": {
+        "name": "WUI_Perimeter_Shield_150m",
+        "polyline_cells": [
+          [
+            33,
+            2
+          ],
+          [
+            44,
+            24
+          ],
+          [
+            54,
+            28
+          ]
+        ],
+        "width_m": 150,
+        "length_km": 8.84,
+        "lead_time_min": 30
+      },
+      "counterfactual_metrics": {
+        "expected_wui_saved_pct": 3.74,
+        "cvar85_wui_loss_pct": 55.78,
+        "spotting_breach_risk_pct": 15.9
+      },
+      "causal_rationale": "Selected 'WUI_Perimeter_Shield_150m' (width=150m, saved=3.7%, breach_risk=15.9%). Rejected 'CloseIn_Narrow_50m' due to 46.2% spotting breach risk.",
+      "payload_bytes": 662
+    },
+    {
+      "packet_type": "SATFIRE_TACTICAL_ALERT_V1",
+      "step": 7,
+      "time_min": 105,
+      "trigger_reason": "PREDICTIVE_CODING_SURPRISE_SPIKE",
+      "cognitive_surprise_St": 1.376,
+      "est_wind_mph": 35.0,
+      "smoke_occlusion_pct": 11.8,
+      "recommended_firebreak": {
+        "name": "CoastalHwy_Reinforced_100m",
+        "polyline_cells": [
+          [
+            28,
+            4
+          ],
+          [
+            48,
+            32
+          ]
+        ],
+        "width_m": 100,
+        "length_km": 8.6,
+        "lead_time_min": 30
+      },
+      "counterfactual_metrics": {
+        "expected_wui_saved_pct": 1.5,
+        "cvar85_wui_loss_pct": 33.99,
+        "spotting_breach_risk_pct": 23.9
+      },
+      "causal_rationale": "Selected 'CoastalHwy_Reinforced_100m' (width=100m, saved=1.5%, breach_risk=23.9%). Rejected 'CloseIn_Narrow_50m' due to 42.6% spotting breach risk.",
+      "payload_bytes": 662
+    },
+    {
+      "packet_type": "SATFIRE_TACTICAL_ALERT_V1",
+      "step": 13,
+      "time_min": 195,
+      "trigger_reason": "PREDICTIVE_CODING_SURPRISE_SPIKE",
+      "cognitive_surprise_St": 1.414,
+      "est_wind_mph": 35.0,
+      "smoke_occlusion_pct": 28.9,
+      "recommended_firebreak": {
+        "name": "CanyonRidge_Wide_100m",
+        "polyline_cells": [
+          [
+            22,
+            16
+          ],
+          [
+            40,
+            38
+          ]
+        ],
+        "width_m": 100,
+        "length_km": 7.11,
+        "lead_time_min": 30
+      },
+      "counterfactual_metrics": {
+        "expected_wui_saved_pct": 0.0,
+        "cvar85_wui_loss_pct": 37.15,
+        "spotting_breach_risk_pct": 40.8
+      },
+      "causal_rationale": "Selected 'CanyonRidge_Wide_100m' (width=100m, saved=0.0%, breach_risk=40.8%). Rejected 'CanyonRidge_Wide_100m' due to 40.8% spotting breach risk.",
+      "payload_bytes": 658
+    },
+    {
+      "packet_type": "SATFIRE_TACTICAL_ALERT_V1",
+      "step": 14,
+      "time_min": 210,
+      "trigger_reason": "PREDICTIVE_CODING_SURPRISE_SPIKE",
+      "cognitive_surprise_St": 1.398,
+      "est_wind_mph": 35.0,
+      "smoke_occlusion_pct": 30.3,
+      "recommended_firebreak": {
+        "name": "CloseIn_Narrow_50m",
+        "polyline_cells": [
+          [
+            18,
+            36
+          ],
+          [
+            34,
+            48
+          ]
+        ],
+        "width_m": 50,
+        "length_km": 5.0,
+        "lead_time_min": 15
+      },
+      "counterfactual_metrics": {
+        "expected_wui_saved_pct": 0.37,
+        "cvar85_wui_loss_pct": 36.6,
+        "spotting_breach_risk_pct": 39.5
+      },
+      "causal_rationale": "Selected 'CloseIn_Narrow_50m' (width=50m, saved=0.4%, breach_risk=39.5%). Rejected 'CloseIn_Narrow_50m' due to 39.5% spotting breach risk.",
+      "payload_bytes": 646
+    }
+  ]
+}

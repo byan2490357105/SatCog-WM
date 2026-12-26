@@ -1,0 +1,329 @@
+{
+  "scenario": "2024 Valencia DANA Flash Flood (Barranco del Poyo, 8h)",
+  "strategies": {
+    "no_intervention": {
+      "step": 16.0,
+      "upland_rain_mmh": 26.0,
+      "urban_rain_mmh": 2.5,
+      "current_discharge_m3s": 2778.9679433142815,
+      "peak_discharge_m3s": 4445.273824310851,
+      "protected_urban_pct": 57.663365615075,
+      "urban_loss_pct": 42.336634384925,
+      "max_urban_depth_m": 1.5277791681465003,
+      "retention_used_pct": 0.0,
+      "gauge_alive": 0.0
+    },
+    "ground_latency_naive_dispatch": {
+      "step": 16.0,
+      "upland_rain_mmh": 26.0,
+      "urban_rain_mmh": 2.5,
+      "current_discharge_m3s": 2680.408346072859,
+      "peak_discharge_m3s": 5196.3549012909425,
+      "protected_urban_pct": 53.14116540933398,
+      "urban_loss_pct": 46.85883459066602,
+      "max_urban_depth_m": 1.6530569979359198,
+      "retention_used_pct": 0.0,
+      "gauge_alive": 0.0,
+      "downlink_mb": 224.0
+    },
+    "satflood_wm_dual_brain": {
+      "step": 16.0,
+      "upland_rain_mmh": 26.0,
+      "urban_rain_mmh": 2.5,
+      "current_discharge_m3s": 1428.960958420087,
+      "peak_discharge_m3s": 1428.960958420087,
+      "protected_urban_pct": 100.0,
+      "urban_loss_pct": 0.0,
+      "max_urban_depth_m": 0.08298922956591263,
+      "retention_used_pct": 100.0,
+      "gauge_alive": 1.0,
+      "sys1_params_m": 41.2,
+      "sys1_vram_mb": 92.0,
+      "sys2_vram_gb": 1.85,
+      "sys2_wakeups": 2.0,
+      "sys2_duty_cycle_pct": 12.5,
+      "raw_stream_mb": 224.0,
+      "tactical_downlink_kb": 1.7216796875,
+      "downlink_compression_pct": 99.99924940722329,
+      "avg_power_w": 8.404875,
+      "avg_sys1_ms": 1.0,
+      "avg_sys2_ms": 5000.0
+    }
+  },
+  "step_logs": [
+    {
+      "step": 0,
+      "time_min": 0,
+      "true_upland_rain_mmh": 48.0,
+      "true_urban_rain_mmh": 2.0,
+      "cloud_cover_pct": 90.4,
+      "surprise_score": 0.2,
+      "est_q_m3s": 251.8,
+      "gauge_alive": true,
+      "woke_system2": true,
+      "trigger_reason": "INITIAL_STORM_ONSET",
+      "downlink_bytes": 862
+    },
+    {
+      "step": 1,
+      "time_min": 30,
+      "true_upland_rain_mmh": 52.0,
+      "true_urban_rain_mmh": 2.0,
+      "cloud_cover_pct": 87.4,
+      "surprise_score": 0.714,
+      "est_q_m3s": 486.3,
+      "gauge_alive": true,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 2,
+      "time_min": 60,
+      "true_upland_rain_mmh": 56.0,
+      "true_urban_rain_mmh": 2.0,
+      "cloud_cover_pct": 92.6,
+      "surprise_score": 0.554,
+      "est_q_m3s": 478.1,
+      "gauge_alive": true,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 3,
+      "time_min": 90,
+      "true_upland_rain_mmh": 60.0,
+      "true_urban_rain_mmh": 2.0,
+      "cloud_cover_pct": 90.3,
+      "surprise_score": 0.187,
+      "est_q_m3s": 481.0,
+      "gauge_alive": true,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 4,
+      "time_min": 120,
+      "true_upland_rain_mmh": 16.0,
+      "true_urban_rain_mmh": 1.0,
+      "cloud_cover_pct": 88.0,
+      "surprise_score": 0.696,
+      "est_q_m3s": 510.5,
+      "gauge_alive": true,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 5,
+      "time_min": 150,
+      "true_upland_rain_mmh": 16.0,
+      "true_urban_rain_mmh": 1.0,
+      "cloud_cover_pct": 86.3,
+      "surprise_score": 0.169,
+      "est_q_m3s": 432.9,
+      "gauge_alive": true,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 6,
+      "time_min": 180,
+      "true_upland_rain_mmh": 135.0,
+      "true_urban_rain_mmh": 5.0,
+      "cloud_cover_pct": 91.5,
+      "surprise_score": 1.614,
+      "est_q_m3s": 397.2,
+      "gauge_alive": true,
+      "woke_system2": true,
+      "trigger_reason": "DANA_CONVECTIVE_SURGE_SPIKE",
+      "downlink_bytes": 901
+    },
+    {
+      "step": 7,
+      "time_min": 210,
+      "true_upland_rain_mmh": 172.0,
+      "true_urban_rain_mmh": 5.0,
+      "cloud_cover_pct": 96.3,
+      "surprise_score": 1.087,
+      "est_q_m3s": 499.4,
+      "gauge_alive": true,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 8,
+      "time_min": 240,
+      "true_upland_rain_mmh": 188.0,
+      "true_urban_rain_mmh": 5.0,
+      "cloud_cover_pct": 96.5,
+      "surprise_score": 0.435,
+      "est_q_m3s": 406.8,
+      "gauge_alive": true,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 9,
+      "time_min": 270,
+      "true_upland_rain_mmh": 182.0,
+      "true_urban_rain_mmh": 5.0,
+      "cloud_cover_pct": 94.8,
+      "surprise_score": 0.466,
+      "est_q_m3s": 365.9,
+      "gauge_alive": true,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 10,
+      "time_min": 300,
+      "true_upland_rain_mmh": 155.0,
+      "true_urban_rain_mmh": 5.0,
+      "cloud_cover_pct": 93.6,
+      "surprise_score": 0.794,
+      "est_q_m3s": 368.4,
+      "gauge_alive": true,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 11,
+      "time_min": 330,
+      "true_upland_rain_mmh": 115.0,
+      "true_urban_rain_mmh": 5.0,
+      "cloud_cover_pct": 88.9,
+      "surprise_score": 0.814,
+      "est_q_m3s": 375.1,
+      "gauge_alive": true,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 12,
+      "time_min": 360,
+      "true_upland_rain_mmh": 80.0,
+      "true_urban_rain_mmh": 2.5,
+      "cloud_cover_pct": 93.2,
+      "surprise_score": 0.7,
+      "est_q_m3s": 357.3,
+      "gauge_alive": true,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 13,
+      "time_min": 390,
+      "true_upland_rain_mmh": 62.0,
+      "true_urban_rain_mmh": 2.5,
+      "cloud_cover_pct": 89.9,
+      "surprise_score": 0.719,
+      "est_q_m3s": 430.1,
+      "gauge_alive": true,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 14,
+      "time_min": 420,
+      "true_upland_rain_mmh": 44.0,
+      "true_urban_rain_mmh": 2.5,
+      "cloud_cover_pct": 89.9,
+      "surprise_score": 0.762,
+      "est_q_m3s": 675.8,
+      "gauge_alive": true,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 15,
+      "time_min": 450,
+      "true_upland_rain_mmh": 26.0,
+      "true_urban_rain_mmh": 2.5,
+      "cloud_cover_pct": 88.3,
+      "surprise_score": 0.534,
+      "est_q_m3s": 879.7,
+      "gauge_alive": true,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    }
+  ],
+  "tactical_downlink_packets": [
+    {
+      "packet_type": "SATFLOOD_TACTICAL_ALERT_V1",
+      "step": 0,
+      "time_min": 0,
+      "trigger_reason": "INITIAL_STORM_ONSET",
+      "cognitive_surprise_St": 0.2,
+      "cloud_cover_pct": 90.4,
+      "ground_gauge_status": "ONLINE",
+      "recommended_gate_dispatch": {
+        "policy_name": "Single_North_Diversion",
+        "reservoir_release_ratio": 0.35,
+        "diversion_north_ratio": 0.4,
+        "diversion_south_ratio": 0.0,
+        "lead_time_min": 30
+      },
+      "rain_free_urban_eta_alert": {
+        "target_districts": [
+          "Torrent",
+          "Paiporta",
+          "Catarroja"
+        ],
+        "overtopping_eta_min": null,
+        "civil_defense_action": "PRECAUTIONARY_STANDBY_CHANNEL_CONTAINED"
+      },
+      "counterfactual_metrics": {
+        "predicted_peak_m3s": 387.9,
+        "urban_saved_pct": 7.55,
+        "cvar85_urban_loss_pct": 0.0
+      },
+      "causal_rationale": "Selected 'Single_North_Diversion' (peak=388 m3/s, urban_saved=7.6%, ETA=contained). Rejected 'Naive_Reservoir_Dump' due to peak-stacking surge (1077 m3/s).",
+      "payload_bytes": 862
+    },
+    {
+      "packet_type": "SATFLOOD_TACTICAL_ALERT_V1",
+      "step": 6,
+      "time_min": 180,
+      "trigger_reason": "DANA_CONVECTIVE_SURGE_SPIKE",
+      "cognitive_surprise_St": 1.614,
+      "cloud_cover_pct": 91.5,
+      "ground_gauge_status": "ONLINE",
+      "recommended_gate_dispatch": {
+        "policy_name": "Optimal_PeakStagger_DualDiversion",
+        "reservoir_release_ratio": 0.24,
+        "diversion_north_ratio": 0.42,
+        "diversion_south_ratio": 0.42,
+        "lead_time_min": 30
+      },
+      "rain_free_urban_eta_alert": {
+        "target_districts": [
+          "Torrent",
+          "Paiporta",
+          "Catarroja"
+        ],
+        "overtopping_eta_min": null,
+        "civil_defense_action": "PRECAUTIONARY_STANDBY_CHANNEL_CONTAINED"
+      },
+      "counterfactual_metrics": {
+        "predicted_peak_m3s": 397.2,
+        "urban_saved_pct": 100.0,
+        "cvar85_urban_loss_pct": 0.0
+      },
+      "causal_rationale": "Selected 'Optimal_PeakStagger_DualDiversion' (peak=397 m3/s, urban_saved=100.0%, ETA=contained). Rejected 'Naive_Reservoir_Dump' due to peak-stacking surge (3160 m3/s).",
+      "payload_bytes": 901
+    }
+  ]
+}

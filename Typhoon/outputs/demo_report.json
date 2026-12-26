@@ -1,0 +1,369 @@
+{
+  "scenario": "2024 Super Typhoon Yagi Nearshore RI & Coastal Surge/Grid Defense (32h)",
+  "strategies": {
+    "no_intervention": {
+      "step": 16.0,
+      "time_hr": 32.0,
+      "eye_r": 22.80000000000001,
+      "eye_c": 13.0,
+      "vmax_kt": 79.0,
+      "p_min_hpa": 972.0,
+      "max_surge_m": 4.672440315936339,
+      "surge_n_m": 3.7579560828728065,
+      "surge_c_m": 4.672440315936339,
+      "surge_s_m": 2.5764648820000464,
+      "infra_damage_pct": 74.79233542747957,
+      "lockdown_econ_loss_pct": 0.0,
+      "net_coastal_protection_pct": 25.20766457252043
+    },
+    "ground_stale_nwp": {
+      "step": 16.0,
+      "time_hr": 32.0,
+      "eye_r": 22.80000000000001,
+      "eye_c": 13.0,
+      "vmax_kt": 79.0,
+      "p_min_hpa": 972.0,
+      "max_surge_m": 4.672440315936339,
+      "surge_n_m": 3.7579560828728065,
+      "surge_c_m": 4.672440315936339,
+      "surge_s_m": 2.5764648820000464,
+      "infra_damage_pct": 73.13481372121505,
+      "lockdown_econ_loss_pct": 3.6960000000000006,
+      "net_coastal_protection_pct": 23.169186278784945,
+      "downlink_mb": 324.0
+    },
+    "blind_full_lockdown": {
+      "step": 16.0,
+      "time_hr": 32.0,
+      "eye_r": 22.80000000000001,
+      "eye_c": 13.0,
+      "vmax_kt": 79.0,
+      "p_min_hpa": 972.0,
+      "max_surge_m": 4.672440315936339,
+      "surge_n_m": 3.7579560828728065,
+      "surge_c_m": 4.672440315936339,
+      "surge_s_m": 2.5764648820000464,
+      "infra_damage_pct": 3.2396765731729755,
+      "lockdown_econ_loss_pct": 19.600000000000005,
+      "net_coastal_protection_pct": 77.16032342682702
+    },
+    "sattyphoon_wm_dual_brain": {
+      "step": 16.0,
+      "time_hr": 32.0,
+      "eye_r": 22.80000000000001,
+      "eye_c": 13.0,
+      "vmax_kt": 79.0,
+      "p_min_hpa": 972.0,
+      "max_surge_m": 4.672440315936339,
+      "surge_n_m": 3.7579560828728065,
+      "surge_c_m": 4.672440315936339,
+      "surge_s_m": 2.5764648820000464,
+      "infra_damage_pct": 3.2396765731729755,
+      "lockdown_econ_loss_pct": 10.584,
+      "net_coastal_protection_pct": 86.17632342682703,
+      "sys1_params_m": 39.6,
+      "sys1_vram_mb": 94.0,
+      "sys2_vram_gb": 1.85,
+      "sys2_wakeups": 3.0,
+      "sys2_duty_cycle_pct": 18.75,
+      "raw_stream_mb": 324.0,
+      "tactical_downlink_kb": 2.5380859375,
+      "downlink_compression_pct": 99.9992350001394,
+      "avg_power_w": 8.401828125,
+      "avg_sys1_ms": 59.22728749999766,
+      "avg_sys2_ms": 5000.0
+    }
+  },
+  "step_logs": [
+    {
+      "step": 0,
+      "time_hr": 0,
+      "true_vmax_kt": 88.0,
+      "scat_vmax_kt": 65.3,
+      "est_vmax_kt": 89.5,
+      "tb_k": 204.4,
+      "surprise_score": 0.321,
+      "woke_system2": true,
+      "trigger_reason": "INITIAL_TYPHOON_APPROACH",
+      "downlink_bytes": 805
+    },
+    {
+      "step": 1,
+      "time_hr": 2,
+      "true_vmax_kt": 89.5,
+      "scat_vmax_kt": 63.5,
+      "est_vmax_kt": 80.3,
+      "tb_k": 206.1,
+      "surprise_score": 0.027,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 2,
+      "time_hr": 4,
+      "true_vmax_kt": 91.0,
+      "scat_vmax_kt": 69.4,
+      "est_vmax_kt": 79.7,
+      "tb_k": 205.5,
+      "surprise_score": 0.687,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 3,
+      "time_hr": 6,
+      "true_vmax_kt": 92.5,
+      "scat_vmax_kt": 64.6,
+      "est_vmax_kt": 90.2,
+      "tb_k": 202.0,
+      "surprise_score": 1.888,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 4,
+      "time_hr": 8,
+      "true_vmax_kt": 94.0,
+      "scat_vmax_kt": 64.1,
+      "est_vmax_kt": 85.4,
+      "tb_k": 204.2,
+      "surprise_score": 0.738,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 5,
+      "time_hr": 10,
+      "true_vmax_kt": 103.6,
+      "scat_vmax_kt": 65.9,
+      "est_vmax_kt": 88.0,
+      "tb_k": 200.4,
+      "surprise_score": 1.809,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 6,
+      "time_hr": 12,
+      "true_vmax_kt": 111.5,
+      "scat_vmax_kt": 70.4,
+      "est_vmax_kt": 108.1,
+      "tb_k": 198.2,
+      "surprise_score": 2.192,
+      "woke_system2": true,
+      "trigger_reason": "NEARSHORE_RI_AND_WOBBLE_SURPRISE",
+      "downlink_bytes": 891
+    },
+    {
+      "step": 7,
+      "time_hr": 14,
+      "true_vmax_kt": 121.6,
+      "scat_vmax_kt": 67.2,
+      "est_vmax_kt": 102.3,
+      "tb_k": 195.8,
+      "surprise_score": 0.417,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 8,
+      "time_hr": 16,
+      "true_vmax_kt": 131.9,
+      "scat_vmax_kt": 74.4,
+      "est_vmax_kt": 122.8,
+      "tb_k": 193.5,
+      "surprise_score": 1.237,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 9,
+      "time_hr": 18,
+      "true_vmax_kt": 138.8,
+      "scat_vmax_kt": 73.1,
+      "est_vmax_kt": 137.1,
+      "tb_k": 189.9,
+      "surprise_score": 0.58,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 10,
+      "time_hr": 20,
+      "true_vmax_kt": 146.4,
+      "scat_vmax_kt": 74.3,
+      "est_vmax_kt": 147.0,
+      "tb_k": 188.0,
+      "surprise_score": 0.337,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 11,
+      "time_hr": 22,
+      "true_vmax_kt": 150.0,
+      "scat_vmax_kt": 74.7,
+      "est_vmax_kt": 145.1,
+      "tb_k": 190.6,
+      "surprise_score": 0.407,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 12,
+      "time_hr": 24,
+      "true_vmax_kt": 95.0,
+      "scat_vmax_kt": 67.4,
+      "est_vmax_kt": 114.7,
+      "tb_k": 204.8,
+      "surprise_score": 2.154,
+      "woke_system2": true,
+      "trigger_reason": "NEARSHORE_RI_AND_WOBBLE_SURPRISE",
+      "downlink_bytes": 903
+    },
+    {
+      "step": 13,
+      "time_hr": 26,
+      "true_vmax_kt": 95.0,
+      "scat_vmax_kt": 69.3,
+      "est_vmax_kt": 97.5,
+      "tb_k": 202.8,
+      "surprise_score": 0.3,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 14,
+      "time_hr": 28,
+      "true_vmax_kt": 95.0,
+      "scat_vmax_kt": 69.8,
+      "est_vmax_kt": 90.8,
+      "tb_k": 204.0,
+      "surprise_score": 0.107,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    },
+    {
+      "step": 15,
+      "time_hr": 30,
+      "true_vmax_kt": 95.0,
+      "scat_vmax_kt": 69.5,
+      "est_vmax_kt": 89.7,
+      "tb_k": 204.2,
+      "surprise_score": 1.779,
+      "woke_system2": false,
+      "trigger_reason": null,
+      "downlink_bytes": 0
+    }
+  ],
+  "tactical_downlink_packets": [
+    {
+      "packet_type": "SATTYPHOON_TACTICAL_ALERT_V1",
+      "step": 0,
+      "time_hr": 0,
+      "trigger_reason": "INITIAL_TYPHOON_APPROACH",
+      "cognitive_surprise_St": 0.321,
+      "latent_vortex_state": {
+        "est_vmax_kt": 89.5,
+        "scatterometer_saturated_kt": 65.3,
+        "est_p_min_hpa": 949.1,
+        "himawari_eyewall_tb_k": 204.4
+      },
+      "sectorized_dispatch": {
+        "policy_name": "Standby_Keep_All_Open",
+        "Sector_N_QuangNinh": "OPEN",
+        "Sector_C_HaiPhong": "OPEN",
+        "Sector_S_RedRiver": "OPEN",
+        "lead_time_hr": 4
+      },
+      "counterfactual_metrics": {
+        "predicted_surges_m_NCS": [
+          0.29,
+          0.79,
+          0.82
+        ],
+        "expected_net_protection_pct": 100.0,
+        "expected_infra_damage_pct": 0.0,
+        "expected_lockdown_loss_pct": 0.0
+      },
+      "causal_rationale": "Selected 'Standby_Keep_All_Open' (levels=(0, 0, 0), net_prot=100.0%). Rejected 'Lock_All_Blindly' due to 0.0% infra damage + 8.4% econ cost.",
+      "payload_bytes": 805
+    },
+    {
+      "packet_type": "SATTYPHOON_TACTICAL_ALERT_V1",
+      "step": 6,
+      "time_hr": 12,
+      "trigger_reason": "NEARSHORE_RI_AND_WOBBLE_SURPRISE",
+      "cognitive_surprise_St": 2.192,
+      "latent_vortex_state": {
+        "est_vmax_kt": 108.1,
+        "scatterometer_saturated_kt": 70.4,
+        "est_p_min_hpa": 936.5,
+        "himawari_eyewall_tb_k": 198.2
+      },
+      "sectorized_dispatch": {
+        "policy_name": "Lock_All_Blindly",
+        "Sector_N_QuangNinh": "FULL_GATE_CLOSE_AND_GRID_ISLAND",
+        "Sector_C_HaiPhong": "FULL_GATE_CLOSE_AND_GRID_ISLAND",
+        "Sector_S_RedRiver": "FULL_GATE_CLOSE_AND_GRID_ISLAND",
+        "lead_time_hr": 4
+      },
+      "counterfactual_metrics": {
+        "predicted_surges_m_NCS": [
+          9.12,
+          8.94,
+          2.37
+        ],
+        "expected_net_protection_pct": 27.9,
+        "expected_infra_damage_pct": 63.7,
+        "expected_lockdown_loss_pct": 8.4
+      },
+      "causal_rationale": "Selected 'Lock_All_Blindly' (levels=(2, 2, 2), net_prot=27.9%). Rejected 'Standby_Keep_All_Open' due to 83.7% infra damage + 0.0% econ cost.",
+      "payload_bytes": 891
+    },
+    {
+      "packet_type": "SATTYPHOON_TACTICAL_ALERT_V1",
+      "step": 12,
+      "time_hr": 24,
+      "trigger_reason": "NEARSHORE_RI_AND_WOBBLE_SURPRISE",
+      "cognitive_surprise_St": 2.154,
+      "latent_vortex_state": {
+        "est_vmax_kt": 114.7,
+        "scatterometer_saturated_kt": 67.4,
+        "est_p_min_hpa": 932.0,
+        "himawari_eyewall_tb_k": 204.8
+      },
+      "sectorized_dispatch": {
+        "policy_name": "Optimal_Lock_North_Center_Open_South",
+        "Sector_N_QuangNinh": "FULL_GATE_CLOSE_AND_GRID_ISLAND",
+        "Sector_C_HaiPhong": "FULL_GATE_CLOSE_AND_GRID_ISLAND",
+        "Sector_S_RedRiver": "OPEN",
+        "lead_time_hr": 4
+      },
+      "counterfactual_metrics": {
+        "predicted_surges_m_NCS": [
+          7.25,
+          7.15,
+          1.79
+        ],
+        "expected_net_protection_pct": 61.4,
+        "expected_infra_damage_pct": 29.3,
+        "expected_lockdown_loss_pct": 9.4
+      },
+      "causal_rationale": "Selected 'Optimal_Lock_North_Center_Open_South' (levels=(2, 2, 0), net_prot=61.4%). Rejected 'Lock_South_StaleNWP' due to 78.0% infra damage + 4.6% econ cost.",
+      "payload_bytes": 903
+    }
+  ]
+}

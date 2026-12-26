@@ -1,0 +1,43 @@
+# Python & Jupyter
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.Python
+.venv/
+venv/
+ENV/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Private unpublished manuscripts, slides, literature PDFs, and strategy notes
+Paper/
+Literature/
+Polar/
+forward.png
+*立项与顶会研究蓝图.md
+**/*立项与顶会研究蓝图.md
+*创新点定位*.md
+星上端侧世界模型_创新点定位与审稿人硬核答辩总纲.md
+*.pdf
+*.docx
+*.pptx
+
+# Large checkpoints, datasets, and Rerun recordings
+*.pt
+*.pth
+*.onnx
+*.ckpt
+*.h5
+*.hdf5
+*.rrd
+**/checkpoints/
+**/onnx_exports/
+**/data/
+Fire/physics_sim/outputs/*.npz
