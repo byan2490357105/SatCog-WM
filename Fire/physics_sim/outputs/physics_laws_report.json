@@ -1,0 +1,72 @@
+{
+  "all_passed": true,
+  "laws": [
+    {
+      "name": "Law 1: Zero-Wind Isotropic Circle & Analytical R0",
+      "passed": true,
+      "r0_theory_m_min": 4.9657,
+      "ros_sim_m_min": 4.6231,
+      "ros_rel_err_pct": 6.9,
+      "radial_cv": 0.0036,
+      "r_mean_m": 244.92,
+      "r_theory_m": 258.63
+    },
+    {
+      "name": "Law 2: Wind Elliptical L/W vs Alexander (1985)",
+      "passed": true,
+      "u_mid_ms": [
+        0.0,
+        2.0,
+        4.0,
+        6.0,
+        8.0
+      ],
+      "lw_theory": [
+        1.0,
+        1.505,
+        2.464,
+        4.149,
+        7.028
+      ],
+      "lw_sim": [
+        1.0,
+        1.303,
+        2.395,
+        4.14,
+        8.121
+      ],
+      "mean_rel_err_pct": 6.4
+    },
+    {
+      "name": "Law 3: Upslope vs Downslope Asymmetry (Rothermel phi_s)",
+      "passed": true,
+      "slope_deg": [
+        0.0,
+        15.0,
+        25.0,
+        35.0
+      ],
+      "upslope_spread_m": [
+        65.0,
+        225.0,
+        545.0,
+        1165.0
+      ],
+      "downslope_spread_m": [
+        65.0,
+        85.0,
+        125.0,
+        165.0
+      ],
+      "upslope_downslope_ratio_35deg": 7.06
+    },
+    {
+      "name": "Law 4: Moisture Extinction & Firebreak vs Albini Spotting",
+      "passed": true,
+      "wet_eta_m": 0.0,
+      "wet_growth_cells": 0,
+      "downwind_burned_without_spotting": 0,
+      "downwind_burned_with_85mph_spotting": 9600
+    }
+  ]
+}

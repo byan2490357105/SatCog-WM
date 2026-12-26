@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SatFire-WM · 3D Forest Wildfire &amp; On-Board Satellite World Model</title>
+  <link rel="stylesheet" href="./style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.164.1/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.164.1/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <canvas id="viewport"></canvas>
+
+  <div id="loadingOverlay" class="loading-overlay">
+    <div class="loading-card">
+      <div class="spinner"></div>
+      <div class="loading-title">Loading Dimensional Wildfire Physics...</div>
+      <div class="loading-sub">Rothermel (1972) · Level-Set PDE · Albini Spotting · 2,370+ 3D Trees</div>
+    </div>
+  </div>
+
+  <!-- Top Header Bar -->
+  <header id="topBar" class="hud-panel top-bar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <div>
+        <div class="brand-title">SatFire-WM <span class="brand-sub">3D Forest &amp; On-Board World Model</span></div>
+        <div class="brand-meta" id="physicsMeta">USFS SH7 · Rothermel (1972) + Level-Set PDE + Albini (1979)</div>
+      </div>
+    </div>
+
+    <div class="header-controls">
+      <button id="physicsBadge" class="pill-btn verified-pill" title="View verified analytical physics laws">
+        ✓ 4/4 Physics Laws Verified
+      </button>
+
+      <div class="seg-group" role="group" aria-label="Counterfactual Scenario">
+        <button id="btnIntervention" class="seg-btn active">🛡️ SatFire-WM Intervention</button>
+        <button id="btnBaseline" class="seg-btn">🔥 No-Intervention Baseline</button>
+      </div>
+
+      <button id="btnCinema" class="pill-btn">🎬 Hide HUD</button>
+      <a class="pill-btn link-btn" href="https://github.com/byan2490357105/SatCog-WM" target="_blank" rel="noopener">GitHub ↗</a>
+    </div>
+  </header>
+
+  <!-- Floating Show HUD button when Cinema Mode is active -->
+  <button id="btnShowHud" class="pill-btn show-hud-btn hidden">👁️ Show HUD</button>
+
+  <!-- Physics Verification Popover -->
+  <div id="physicsModal" class="hud-panel physics-modal hidden">
+    <div class="modal-head">
+      <strong>Analytical Physics Verification (verify_physics_laws.py)</strong>
+      <button id="btnCloseModal" class="close-x">✕</button>
+    </div>
+    <div id="physicsLawsList" class="laws-list"></div>
+  </div>
+
+  <!-- Right Dock: On-Board Satellite Brain -->
+  <aside id="rightDock" class="hud-panel right-dock">
+    <div class="dock-title">🛰️ On-Board Satellite Brain</div>
+
+    <div class="goes-wrap">
+      <div class="goes-head">
+        <span>GOES 2 km Thermal (8×8)</span>
+        <span id="smokeVal" class="mono">Smoke: 0.0%</span>
+      </div>
+      <canvas id="goesCanvas" width="160" height="160"></canvas>
+    </div>
+
+    <div class="metrics-grid">
+      <div class="metric-card highlight">
+        <div class="m-label">WUI Protected</div>
+        <div class="m-val" id="mWui">100.0%</div>
+        <div class="m-delta" id="mWuiDelta">+0.0% vs Baseline</div>
+      </div>
+      <div class="metric-card">
+        <div class="m-label">Wind (20-ft)</div>
+        <div class="m-val" id="mWind">35 mph</div>
+      </div>
+      <div class="metric-card">
+        <div class="m-label">Max ROS (Rothermel)</div>
+        <div class="m-val" id="mRos">0 m/min</div>
+      </div>
+      <div class="metric-card">
+        <div class="m-label">Byram Intensity</div>
+        <div class="m-val" id="mByram">0 kW/m</div>
+      </div>
+      <div class="metric-card">
+        <div class="m-label">Firebreak Progress</div>
+        <div class="m-val" id="mFb">0.0%</div>
+      </div>
+      <div class="metric-card">
+        <div class="m-label">Burned / Embers</div>
+        <div class="m-val" id="mArea">0.0 km²</div>
+      </div>
+    </div>
+
+    <div class="surprise-wrap">
+      <div class="goes-head">
+        <span>Predictive Surprise 𝒮ₜ (δ = 1.35)</span>
+        <span id="surpriseVal" class="mono">0.25</span>
+      </div>
+      <canvas id="surpriseCanvas" width="268" height="72"></canvas>
+    </div>
+
+    <div id="alertBox" class="alert-box standby">
+      <div class="alert-title" id="alertTitle">System 1 Monitoring (Standby)</div>
+      <div class="alert-msg" id="alertMsg">Event-driven System 2 (&lt;2 KB downlink) wakes only on predictive surprise 𝒮ₜ &gt; 1.35.</div>
+    </div>
+  </aside>
+
+  <!-- Bottom-Left Legend -->
+  <div id="legendBar" class="hud-panel legend-bar">
+    <span><i class="dot" style="background:#2f6b3b"></i>Pine Forest</span>
+    <span><i class="dot" style="background:#f59e0b"></i>Preheating</span>
+    <span><i class="dot" style="background:#ff5500"></i>Active Flame</span>
+    <span><i class="dot" style="background:#2a2626"></i>Charred</span>
+    <span><i class="dot" style="background:#d6be86"></i>Firebreak</span>
+    <span><i class="dot" style="background:#93c5fd"></i>WUI Homes</span>
+    <span><i class="dot" style="background:#facc15"></i>Bulldozers / Embers</span>
+  </div>
+
+  <!-- Bottom Control Dock -->
+  <footer id="bottomDock" class="hud-panel bottom-dock">
+    <div class="play-controls">
+      <button id="btnPlay" class="pill-btn primary-btn">⏸ Pause</button>
+      <select id="speedSelect" class="speed-select" aria-label="Playback speed">
+        <option value="0.5">0.5×</option>
+        <option value="1" selected>1.0×</option>
+        <option value="2">2.0×</option>
+      </select>
+    </div>
+
+    <div class="scrubber-wrap">
+      <input id="timeSlider" type="range" min="0" max="71" value="0" step="1" />
+      <div class="time-readout mono" id="timeReadout">t = 0.0 / 172.8 min</div>
+    </div>
+
+    <div class="cam-controls">
+      <button class="pill-btn cam-btn active" data-cam="overview">Overview</button>
+      <button class="pill-btn cam-btn" data-cam="satellite">Satellite</button>
+      <button class="pill-btn cam-btn" data-cam="bulldozer">Bulldozer Cam</button>
+      <button class="pill-btn cam-btn" data-cam="wui">WUI Defense</button>
+    </div>
+  </footer>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

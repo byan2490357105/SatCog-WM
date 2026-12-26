@@ -563,7 +563,7 @@ class ContinuousWildfirePhysics:
 
         # 1) Albini (1979) / Manzello lofted firebrand spotting driven by Byram fireline intensity
         if self.enable_spotting and wind_mph > 45.0 and len(active_pts) > 0:
-            n_spawn = min(14, max(1, len(active_pts) // 16))
+            n_spawn = min(14, len(active_pts), max(1, len(active_pts) // 16))
             picks = active_pts[self.rng.choice(len(active_pts), size=n_spawn, replace=False)]
             for r, c in picks:
                 ib = float(self.byram_kw_m[r, c])
@@ -625,7 +625,7 @@ class ContinuousWildfirePhysics:
 
         # 2) Buoyant 3D smoke plume parcels
         if len(active_pts) > 0:
-            n_sm = min(18, max(2, len(active_pts) // 12))
+            n_sm = min(18, len(active_pts), max(2, len(active_pts) // 12))
             picks = active_pts[self.rng.choice(len(active_pts), size=n_sm, replace=False)]
             for r, c in picks:
                 self.smoke_parcels.append(

@@ -40,4 +40,6 @@ forward.png
 **/checkpoints/
 **/onnx_exports/
 **/data/
+!docs/data/
+!docs/data/*.json
 Fire/physics_sim/outputs/*.npz

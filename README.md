@@ -1,5 +1,6 @@
 # SatCog-WM: On-Orbit Dual-Brain Satellite World Model Suite
 
+[![Live 3D Sandbox](https://img.shields.io/badge/Live%203D%20Sandbox-GitHub%20Pages-orange?logo=three.js)](https://byan2490357105.github.io/SatCog-WM/)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/byan2490357105/SatCog-WM/blob/main/Fire/SatFire_WM_Colab_3D_Demo.ipynb)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
@@ -13,9 +14,11 @@
 
 ---
 
-## 3D Continuous-Physics Wildfire Simulation (`Fire/physics_sim/`)
+## 3D Dimensional Physics & Forest Sandbox (`Fire/physics_sim/` & `docs/`)
 
-`Fire/` (**SatFire-WM**, our flagship branch) includes a 3D continuous-physics simulator (`rothermel_solver.py`) featuring anisotropic Rothermel wind-slope heat flux, 3D ballistic spotting embers, dynamic bulldozer firebreak excavation, 2 km GOES degradation, and **in-browser 3D Rerun / Plotly visualization** on free Google Colab T4 GPUs.
+`Fire/` (**SatFire-WM**, our flagship branch) includes a **dimensional Rothermel (1972) + Osher-Sethian Level-Set PDE + Albini (1979) 3D Spotting** solver (`rothermel_solver.py`, **4/4 physical laws verified** by `verify_physics_laws.py`: zero-wind circle ROS error 6.9%, Alexander 1985 $L/W$ mean error 6.4%, 35° upslope asymmetry 7.1×, moisture extinction & barrier spotting).
+
+Open the **[Interactive 3D Forest & Bulldozer Sandbox](https://byan2490357105.github.io/SatCog-WM/)** (`docs/`) directly in your browser to watch **2,370+ 3D pine trees, flickering flames, volumetric smoke, tracked bulldozers excavating firebreaks, WUI homes, and the On-Board Satellite HUD** (`100.0%` WUI protected vs `62.49%` no-intervention baseline).
 
 ![SatFire-WM 3D Physics Keyframes](Fire/physics_sim/outputs/california_3d_keyframes.png)
 
