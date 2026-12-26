@@ -21,7 +21,7 @@
     <div class="loading-card">
       <div class="spinner"></div>
       <div class="loading-title">Loading Dimensional Wildfire Physics...</div>
-      <div class="loading-sub">Rothermel (1972) · Level-Set PDE · Albini Spotting · 2,370+ 3D Trees</div>
+      <div class="loading-sub">Rothermel (1972) · Level-Set PDE · Albini Spotting · World Model +30m</div>
     </div>
   </div>
 
@@ -36,21 +36,27 @@
     </div>
 
     <div class="header-controls">
-      <button id="physicsBadge" class="pill-btn verified-pill" title="View verified analytical physics laws">
-        ✓ 4/4 Physics Laws Verified
-      </button>
-
-      <div class="seg-group" role="group" aria-label="Counterfactual Scenario">
-        <button id="btnIntervention" class="seg-btn active">🛡️ SatFire-WM Intervention</button>
-        <button id="btnBaseline" class="seg-btn">🔥 No-Intervention Baseline</button>
+      <div class="seg-group" role="group" aria-label="Operating Mode">
+        <button id="modeReplay" class="seg-btn active">📊 3-Strategy Replay</button>
+        <button id="modeLab" class="seg-btn">🧪 Live Physics Lab</button>
       </div>
 
+      <div id="strategyGroup" class="seg-group" role="group" aria-label="Counterfactual Strategy">
+        <button id="btnClosedLoop" class="seg-btn active">🛡️ Closed-Loop</button>
+        <button id="btnStatic" class="seg-btn">🧱 Static Line</button>
+        <button id="btnBaseline" class="seg-btn">🔥 No-Intervention</button>
+      </div>
+
+      <button id="btnWmOverlay" class="pill-btn active">🧠 WM Forecast (+30m)</button>
+      <button id="btnWindOverlay" class="pill-btn active">💨 Wind</button>
+      <button id="physicsBadge" class="pill-btn verified-pill" title="View verified analytical physics laws">
+        ✓ 4/4 Laws
+      </button>
       <button id="btnCinema" class="pill-btn">🎬 Hide HUD</button>
       <a class="pill-btn link-btn" href="https://github.com/byan2490357105/SatCog-WM" target="_blank" rel="noopener">GitHub ↗</a>
     </div>
   </header>
 
-  <!-- Floating Show HUD button when Cinema Mode is active -->
   <button id="btnShowHud" class="pill-btn show-hud-btn hidden">👁️ Show HUD</button>
 
   <!-- Physics Verification Popover -->
@@ -62,16 +68,62 @@
     <div id="physicsLawsList" class="laws-list"></div>
   </div>
 
+  <!-- Left Drawer: Live Physics Lab (visible in Live Lab mode) -->
+  <aside id="labDock" class="hud-panel lab-dock hidden">
+    <div class="dock-title">🧪 Live Physics Lab (Rothermel + Level-Set)</div>
+    <div class="lab-note">Initial &amp; boundary conditions are freely adjustable; governing physics laws remain strict.</div>
+
+    <div class="tool-group">
+      <button class="pill-btn tool-btn active" data-tool="ignite">🔥 Ignite Fire</button>
+      <button class="pill-btn tool-btn" data-tool="firebreak">🚜 Paint Firebreak</button>
+      <button class="pill-btn tool-btn" data-tool="orbit">👀 Orbit</button>
+    </div>
+
+    <div class="slider-row">
+      <div class="slider-head"><span>Wind Speed (20-ft)</span><span id="lblWindMph" class="mono">55 mph</span></div>
+      <input id="slWindMph" type="range" min="0" max="90" step="1" value="55" />
+    </div>
+
+    <div class="slider-row">
+      <div class="slider-head"><span>Wind Direction</span><span id="lblWindDeg" class="mono">225° (SW)</span></div>
+      <input id="slWindDeg" type="range" min="0" max="355" step="5" value="225" />
+    </div>
+
+    <div class="slider-row">
+      <div class="slider-head"><span>Fuel Moisture M_f (Mx=15%)</span><span id="lblMoisture" class="mono">6.8%</span></div>
+      <input id="slMoisture" type="range" min="4" max="20" step="0.5" value="6.8" />
+    </div>
+
+    <label class="check-row">
+      <input id="chkSpotting" type="checkbox" checked />
+      <span>Albini (1979) 3D Spotting Embers</span>
+    </label>
+
+    <div class="lab-actions">
+      <button id="btnLabClear" class="pill-btn">🔄 Clear Forest</button>
+      <button id="btnLabDefault" class="pill-btn primary-btn">🔥 Palisades Default</button>
+    </div>
+  </aside>
+
   <!-- Right Dock: On-Board Satellite Brain -->
   <aside id="rightDock" class="hud-panel right-dock">
     <div class="dock-title">🛰️ On-Board Satellite Brain</div>
 
-    <div class="goes-wrap">
-      <div class="goes-head">
-        <span>GOES 2 km Thermal (8×8)</span>
-        <span id="smokeVal" class="mono">Smoke: 0.0%</span>
+    <div class="dual-views">
+      <div class="goes-wrap">
+        <div class="goes-head">
+          <span>GOES 2km (8×8)</span>
+          <span id="smokeVal" class="mono">0%</span>
+        </div>
+        <canvas id="goesCanvas" width="128" height="128"></canvas>
       </div>
-      <canvas id="goesCanvas" width="160" height="160"></canvas>
+      <div class="goes-wrap">
+        <div class="goes-head">
+          <span>WM Forecast (+30m)</span>
+          <span class="mono" style="color:#38bdf8">16×16</span>
+        </div>
+        <canvas id="wmCanvas" width="128" height="128"></canvas>
+      </div>
     </div>
 
     <div class="metrics-grid">
@@ -107,7 +159,7 @@
         <span>Predictive Surprise 𝒮ₜ (δ = 1.35)</span>
         <span id="surpriseVal" class="mono">0.25</span>
       </div>
-      <canvas id="surpriseCanvas" width="268" height="72"></canvas>
+      <canvas id="surpriseCanvas" width="268" height="68"></canvas>
     </div>
 
     <div id="alertBox" class="alert-box standby">
@@ -119,12 +171,11 @@
   <!-- Bottom-Left Legend -->
   <div id="legendBar" class="hud-panel legend-bar">
     <span><i class="dot" style="background:#2f6b3b"></i>Pine Forest</span>
-    <span><i class="dot" style="background:#f59e0b"></i>Preheating</span>
     <span><i class="dot" style="background:#ff5500"></i>Active Flame</span>
-    <span><i class="dot" style="background:#2a2626"></i>Charred</span>
     <span><i class="dot" style="background:#d6be86"></i>Firebreak</span>
     <span><i class="dot" style="background:#93c5fd"></i>WUI Homes</span>
     <span><i class="dot" style="background:#facc15"></i>Bulldozers / Embers</span>
+    <span><i class="dot" style="background:#22d3ee"></i>WM +30m Front</span>
   </div>
 
   <!-- Bottom Control Dock -->

@@ -18,7 +18,9 @@
 
 `Fire/` (**SatFire-WM**, our flagship branch) includes a **dimensional Rothermel (1972) + Osher-Sethian Level-Set PDE + Albini (1979) 3D Spotting** solver (`rothermel_solver.py`, **4/4 physical laws verified** by `verify_physics_laws.py`: zero-wind circle ROS error 6.9%, Alexander 1985 $L/W$ mean error 6.4%, 35° upslope asymmetry 7.1×, moisture extinction & barrier spotting).
 
-Open the **[Interactive 3D Forest & Bulldozer Sandbox](https://byan2490357105.github.io/SatCog-WM/)** (`docs/`) directly in your browser to watch **2,370+ 3D pine trees, flickering flames, volumetric smoke, tracked bulldozers excavating firebreaks, WUI homes, and the On-Board Satellite HUD** (`100.0%` WUI protected vs `62.49%` no-intervention baseline).
+Open the **[Interactive 3D Forest & Bulldozer Sandbox](https://byan2490357105.github.io/SatCog-WM/)** (`docs/`) directly in your browser to explore:
+- **3-Strategy Closed-Loop Replay**: `SatFire-WM Closed-Loop` (**98.3%** WUI protected, dynamically dispatching `Bulldozer_Charlie` on 90 mph Albini spotting breach) vs `Static One-Shot` (**94.39%**) vs `No-Intervention` (**62.49%**), complete with 3D wind streamlines, `+30 min` World Model forecast hologram, and side-by-side `GOES 8×8` vs `World Model 16×16` HUD.
+- **🧪 Live Physics Lab**: Click 3D terrain to ignite fires or paint firebreaks, and adjust Wind Speed, Direction, and Fuel Moisture ($M_x = 15\%$ physical extinction) in real time via our browser-side `Float32Array` Rothermel + Level-Set engine.
 
 ![SatFire-WM 3D Physics Keyframes](Fire/physics_sim/outputs/california_3d_keyframes.png)
 

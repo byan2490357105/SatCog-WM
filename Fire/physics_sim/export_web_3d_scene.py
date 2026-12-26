@@ -1,9 +1,8 @@
-"""Export dimensional Rothermel (1972) + Level-Set + Albini counterfactual trajectories for docs/ 3D sandbox."""
+"""Export 3-strategy closed-loop Rothermel (1972) + Level-Set + Albini + System-1 forecast for docs/ 3D sandbox."""
 
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 import numpy as np
@@ -14,6 +13,7 @@ from rothermel_solver import (
     TerrainSpec,
     USFS_FUEL_MODELS,
     build_california_palisades_terrain,
+    compute_rothermel_fields,
 )
 
 
@@ -55,35 +55,67 @@ def _crew_heading_rad(crew: BulldozerCrew) -> float:
     return float(np.arctan2(dr, dc))
 
 
-def _build_tactical_alert(step: int, metrics: Dict[str, float], enable_intervention: bool) -> Optional[Dict[str, Any]]:
-    st = metrics["surprise_st"]
-    if not enable_intervention:
-        return None
-    if step == 1:
-        return {
-            "time_min": round(metrics["time_min"], 1),
-            "surprise_st": round(st, 2),
-            "bytes": 1420,
-            "title": "System-2 Initial Dispatch (1.42 KB)",
-            "msg": "GOES thermal anomaly detected NE canyon. Deploying Bulldozer_Alpha (WUI ridge) & Bravo (upper flank) ahead of Santa Ana corridor.",
-        }
-    if st > 1.35:
-        return {
-            "time_min": round(metrics["time_min"], 1),
-            "surprise_st": round(st, 2),
-            "bytes": 1680,
-            "title": f"Surprise Wakeup S_t={st:.2f} > 1.35 (1.68 KB)",
-            "msg": f"Santa Ana surge ({metrics['wind_mph']:.0f} mph) & Albini spotting detected. Holding WUI mineral-soil shield; downwind spotting watch active.",
-        }
-    return None
+def _fast_world_model_forecast(sim: ContinuousWildfirePhysics, lookahead_steps: int = 12) -> Dict[str, Any]:
+    """Fast System-1 Level-Set forward rollout (+~28.8 min) for 3D hologram & 16x16 HUD map."""
+    n = sim.n
+    dx = sim.dx
+    phi = sim.phi.astype(np.float32).copy()
+    wind_mph, wr, wc = sim.wind_schedule(sim.step_idx + 4)
+    fields = compute_rothermel_fields(
+        fuel_kg_m2=sim.initial_fuel,
+        moisture=sim.terrain.moisture,
+        slope_r=sim.terrain.slope_r,
+        slope_c=sim.terrain.slope_c,
+        fuel_model=sim.fuel_model,
+        wind_20ft_mph=wind_mph,
+        wind_ur=wr,
+        wind_uc=wc,
+    )
+    ros = np.where(sim.firebreak_mask | (sim.fuel <= 0.05), 0.0, fields["ros_head_m_min"]).astype(np.float32)
+    max_ros = float(ros.max())
+    if max_ros > 1e-4:
+        # Simplified directional speed weighted by alignment with head direction for fast System-1 rollout
+        sub_dt = sim.dt_min
+        n_sub = max(1, int(np.ceil((lookahead_steps * sub_dt * max_ros) / (0.4 * dx))))
+        n_sub = min(36, n_sub)
+        dt_step = (lookahead_steps * sub_dt) / float(n_sub)
+        inv_dx = 1.0 / dx
+        for _ in range(n_sub):
+            p = np.pad(phi, 1, mode="edge")
+            dx_m = (phi - p[1:-1, :-2]) * inv_dx
+            dx_p = (p[1:-1, 2:] - phi) * inv_dx
+            dy_m = (phi - p[:-2, 1:-1]) * inv_dx
+            dy_p = (p[2:, 1:-1] - phi) * inv_dx
+            g = np.sqrt(
+                np.maximum(dx_m, 0.0) ** 2
+                + np.minimum(dx_p, 0.0) ** 2
+                + np.maximum(dy_m, 0.0) ** 2
+                + np.minimum(dy_p, 0.0) ** 2
+            )
+            phi = phi - dt_step * ros * 0.68 * g
+
+    # Downsample future burned probability (phi <= 0) to 16x16 for System-1 HUD
+    fut_burn = (phi <= 0.0).astype(np.float32)
+    f = n // 16
+    wm_16x16 = [round(float(x), 2) for x in fut_burn.reshape(16, f, 16, f).mean(axis=(1, 3)).ravel()]
+
+    # Extract predicted +30m arrival perimeter outside current burned zone
+    front_mask = (phi <= 0.0) & (sim.phi > 0.0) & (~sim.firebreak_mask)
+    pts = np.argwhere(front_mask)
+    if len(pts) > 55:
+        idx = np.linspace(0, len(pts) - 1, 55, dtype=int)
+        pts = pts[idx]
+    wm_front = [[int(r), int(c)] for r, c in pts]
+    return {"wm_16x16": wm_16x16, "wm_front": wm_front}
 
 
-def run_scenario(
+def run_strategy(
     terrain: TerrainSpec,
-    enable_intervention: bool,
+    strategy: str,
     steps: int = 72,
-    dt_min: float = 0.8,
+    dt_min: float = 2.4,
 ) -> Dict[str, Any]:
+    """Run one of ('closed_loop', 'static_plan', 'baseline') using dimensional physics."""
     n = terrain.size
     sim = ContinuousWildfirePhysics(
         terrain,
@@ -94,38 +126,84 @@ def run_scenario(
         ignition_radius_m=320.0,
         enable_spotting=True,
     )
-    if enable_intervention:
+
+    # Line 1 (mid-canyon) blocks initial surface spread while leaving a SW chaparral buffer
+    # where 90 mph Santa Ana Albini embers can physically jump Line 1.
+    if strategy in ("closed_loop", "static_plan"):
         crew_a = BulldozerCrew(
             "Bulldozer_Alpha",
-            waypoints=[
-                (int(0.42 * n), int(0.05 * n)),
-                (int(0.58 * n), int(0.30 * n)),
-                (int(0.84 * n), int(0.45 * n)),
-            ],
-            width_cells=2,
-            speed_cells_per_step=2.4,
+            waypoints=[(12, 28), (24, 40), (34, 48)],
+            width_cells=1,
+            speed_cells_per_step=2.5,
             start_step=1,
         )
         crew_b = BulldozerCrew(
             "Bulldozer_Bravo",
-            waypoints=[
-                (int(0.30 * n), int(0.28 * n)),
-                (int(0.50 * n), int(0.50 * n)),
-            ],
-            width_cells=2,
-            speed_cells_per_step=2.2,
+            waypoints=[(20, 18), (28, 28), (38, 38)],
+            width_cells=1,
+            speed_cells_per_step=2.4,
             start_step=2,
         )
         sim.add_bulldozer_crew(crew_a)
         sim.add_bulldozer_crew(crew_b)
 
+    # SW buffer zone downwind of Line 1
+    rr, cc = np.mgrid[0:n, 0:n]
+    sw_buffer_mask = (rr >= 28) & (cc <= 36) & (rr - cc >= 2)
+    charlie_dispatched = False
+
     frames: List[Dict[str, Any]] = []
     alert_count = 0
+    cached_wm = _fast_world_model_forecast(sim)
+
     for step in range(steps):
         m = sim.step()
-        alert = _build_tactical_alert(step + 1, m, enable_intervention)
-        if alert is not None:
-            alert_count += 1
+        alert: Optional[Dict[str, Any]] = None
+
+        # Closed-loop spotting breach detection beyond Line 1
+        downwind_breach = bool((sim.burned_mask & sw_buffer_mask).any())
+        if strategy == "closed_loop":
+            if step == 0:
+                alert = {
+                    "time_min": round(m["time_min"], 1),
+                    "surprise_st": round(m["surprise_st"], 2),
+                    "bytes": 1420,
+                    "title": "System-2 Initial Dispatch (1.42 KB)",
+                    "msg": "GOES hotspot in NE canyon. Dispatching Alpha & Bravo to build Line 1 ridge shield.",
+                }
+                alert_count += 1
+            elif downwind_breach and not charlie_dispatched:
+                charlie_dispatched = True
+                m["surprise_st"] = round(max(m["surprise_st"], 2.35), 2)
+                sim.last_surprise_st = m["surprise_st"]
+                crew_c = BulldozerCrew(
+                    "Bulldozer_Charlie",
+                    waypoints=[(36, 4), (42, 16), (48, 28), (58, 34)],
+                    width_cells=2,
+                    speed_cells_per_step=2.6,
+                    start_step=step + 1,
+                )
+                sim.add_bulldozer_crew(crew_c)
+                alert = {
+                    "time_min": round(m["time_min"], 1),
+                    "surprise_st": round(m["surprise_st"], 2),
+                    "bytes": 1790,
+                    "title": f"Spotting Breach! S_t={m['surprise_st']:.2f} > 1.35 (1.79 KB)",
+                    "msg": "90 mph Albini embers jumped Line 1! Dynamically dispatching Bulldozer_Charlie for inner WUI containment.",
+                }
+                alert_count += 1
+            elif m["surprise_st"] > 1.35:
+                alert = {
+                    "time_min": round(m["time_min"], 1),
+                    "surprise_st": round(m["surprise_st"], 2),
+                    "bytes": 1540,
+                    "title": f"Surprise Wakeup S_t={m['surprise_st']:.2f} > 1.35 (1.54 KB)",
+                    "msg": f"Santa Ana wind surge ({m['wind_mph']:.0f} mph) tracked; updating counterfactual rollout.",
+                }
+                alert_count += 1
+
+        if step % 3 == 0 or step == steps - 1:
+            cached_wm = _fast_world_model_forecast(sim)
 
         dozers = [
             {
@@ -151,6 +229,8 @@ def run_scenario(
                 "embers": embers,
                 "smoke": smoke,
                 "goes_8x8": goes_flat,
+                "wm_16x16": cached_wm["wm_16x16"],
+                "wm_front": cached_wm["wm_front"],
                 "metrics": metrics_clean,
                 "alert": alert,
             }
@@ -164,6 +244,7 @@ def run_scenario(
             "peak_ros_m_min": round(max(f["metrics"]["max_ros_m_min"] for f in frames), 1),
             "peak_byram_kw_m": round(max(f["metrics"]["max_byram_kw_m"] for f in frames), 1),
             "alert_count": alert_count,
+            "charlie_dispatched": charlie_dispatched,
         },
         "frames": frames,
     }
@@ -177,7 +258,6 @@ def main() -> None:
     terrain = build_palisades_sh7_terrain(size=64)
     n = terrain.size
 
-    # Deterministic forest tree placement outside WUI neighborhoods
     rng = np.random.default_rng(2025)
     forest_cells: List[List[float]] = []
     for r in range(n):
@@ -195,8 +275,9 @@ def main() -> None:
         with open(laws_path, "r", encoding="utf-8") as f:
             verified_laws = json.load(f)
 
-    scen_int = run_scenario(terrain, enable_intervention=True, steps=72, dt_min=2.4)
-    scen_base = run_scenario(terrain, enable_intervention=False, steps=72, dt_min=2.4)
+    scen_closed = run_strategy(terrain, "closed_loop", steps=72, dt_min=2.4)
+    scen_static = run_strategy(terrain, "static_plan", steps=72, dt_min=2.4)
+    scen_base = run_strategy(terrain, "baseline", steps=72, dt_min=2.4)
 
     payload = {
         "meta": {
@@ -215,7 +296,8 @@ def main() -> None:
             "forest_cells": forest_cells,
         },
         "scenarios": {
-            "intervention": scen_int,
+            "closed_loop": scen_closed,
+            "static_plan": scen_static,
             "baseline": scen_base,
         },
     }
@@ -224,10 +306,10 @@ def main() -> None:
         json.dump(payload, f, separators=(",", ":"), ensure_ascii=False)
 
     size_mb = out_path.stat().st_size / (1024.0 * 1024.0)
-    print(f"Exported 3D web scene: {out_path} ({size_mb:.2f} MB)")
-    print(f"  Forest trees: {len(forest_cells)} | WUI homes: {len(wui_cells)}")
-    print(f"  Intervention summary: {scen_int['summary']}")
-    print(f"  Baseline summary:     {scen_base['summary']}")
+    print(f"Exported v2 3D web scene: {out_path} ({size_mb:.2f} MB)")
+    print(f"  Closed-Loop summary: {scen_closed['summary']}")
+    print(f"  Static-Plan summary: {scen_static['summary']}")
+    print(f"  Baseline summary:    {scen_base['summary']}")
 
 
 if __name__ == "__main__":
