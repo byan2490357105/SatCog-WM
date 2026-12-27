@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 import sys
 from pathlib import Path
@@ -148,6 +149,7 @@ class WildfireSpreadTSDataset(Dataset):
         stride: int = 2,
         seed: int = 42,
         preload_ram: bool = False,
+        preload_workers: int = 4,
     ) -> None:
         self.data_dir = Path(data_dir)
         # Auto-descend if caller passed parent kaggle dataset root
@@ -197,12 +199,16 @@ class WildfireSpreadTSDataset(Dataset):
 
         self._cache: Optional[List[Dict[str, torch.Tensor]]] = None
         if preload_ram and self.windows:
-            self._cache = []
             total = len(self.windows)
-            for i in range(total):
-                self._cache.append(self._load_tif_window(self.windows[i], i))
-                if (i + 1) % 100 == 0 or (i + 1) == total:
-                    print(f"  Preloaded {i + 1}/{total} WildfireSpreadTS sequences into RAM")
+            self._cache = [None] * total  # type: ignore[list-item]
+            with ThreadPoolExecutor(max_workers=max(1, preload_workers)) as ex:
+                for done_idx, (i, item) in enumerate(
+                    ex.map(lambda pair: (pair[0], self._load_tif_window(pair[1], pair[0])), enumerate(self.windows)),
+                    start=1,
+                ):
+                    self._cache[i] = item
+                    if done_idx % 100 == 0 or done_idx == total:
+                        print(f"  Preloaded {done_idx}/{total} WildfireSpreadTS sequences into RAM")
 
     def __len__(self) -> int:
         return len(self.legacy_files) if self.legacy_files else len(self.windows)

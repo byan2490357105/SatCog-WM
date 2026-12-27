@@ -201,6 +201,29 @@ def train_satfire(model: SatFireJEPAWorldModel, loader: DataLoader, epochs: int,
             print(f"  [{tag}] Epoch {ep:02d}/{epochs} | Loss={tot / max(1, len(loader)):.4f}")
 
 
+def apply_smoke_mask_eval(
+    goes_seq: torch.Tensor,
+    smoke_seq: torch.Tensor,
+    smoke_rate: float,
+    seed_offset: int = 0,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Deterministically apply 4x4 heavy-smoke occlusion in RAM so test GeoTIFFs are read once."""
+    if smoke_rate <= 0.0:
+        return goes_seq, smoke_seq
+    goes_out = goes_seq.clone()
+    smoke_out = smoke_seq.clone()
+    gen = torch.Generator(device="cpu").manual_seed(12345 + seed_offset)
+    b, t = goes_out.shape[:2]
+    for i in range(b):
+        for step in range(t):
+            if float(torch.rand(1, generator=gen).item()) < smoke_rate:
+                r0 = int(torch.randint(0, 5, (1,), generator=gen).item())
+                c0 = int(torch.randint(0, 5, (1,), generator=gen).item())
+                smoke_out[i, step, 0, r0 : r0 + 4, c0 : c0 + 4] = 1.0
+                goes_out[i, step, 0, r0 : r0 + 4, c0 : c0 + 4] = 0.0
+    return goes_out, smoke_out
+
+
 @torch.no_grad()
 def evaluate_model(
     name: str,
@@ -209,6 +232,7 @@ def evaluate_model(
     device: torch.device,
     is_satfire: bool = False,
     zero_smoke: bool = False,
+    eval_smoke_rate: float = 0.0,
     blind_last_k: int = 0,
 ) -> Tuple[Dict[str, float], List[np.ndarray]]:
     if model is not None:
@@ -223,8 +247,11 @@ def evaluate_model(
 
     for b_idx, batch in enumerate(loader):
         static_ctx = batch["static_ctx"].to(device)
-        goes_seq = batch["goes_seq"].to(device).clone()
-        smoke_seq = torch.zeros_like(batch["smoke_seq"]).to(device) if zero_smoke else batch["smoke_seq"].to(device).clone()
+        goes_raw, smoke_raw = apply_smoke_mask_eval(
+            batch["goes_seq"], batch["smoke_seq"], eval_smoke_rate, seed_offset=b_idx * 97
+        )
+        goes_seq = goes_raw.to(device)
+        smoke_seq = torch.zeros_like(smoke_raw).to(device) if zero_smoke else smoke_raw.to(device)
         if blind_last_k > 0 and goes_seq.shape[1] > blind_last_k:
             goes_seq[:, -blind_last_k:] = 0.0
             if not zero_smoke:
@@ -388,7 +415,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seq-len", type=int, default=5)
     p.add_argument("--max-train", type=int, default=900)
     p.add_argument("--max-test", type=int, default=250)
-    p.add_argument("--epochs", type=int, default=16)
+    p.add_argument("--epochs", type=int, default=22)
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--smoke-rate", type=float, default=0.35)
     p.add_argument("--no-preload-ram", action="store_true")
@@ -412,13 +439,9 @@ def main() -> None:
     test_clear_ds = WildfireSpreadTSDataset(
         args.data_dir, years=test_years, seq_len=args.seq_len, smoke_occlusion_rate=0.0, max_samples=args.max_test, preload_ram=preload
     )
-    test_smoke_ds = WildfireSpreadTSDataset(
-        args.data_dir, years=test_years, seq_len=args.seq_len, smoke_occlusion_rate=args.smoke_rate, max_samples=args.max_test, preload_ram=preload
-    )
 
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=0 if preload else 2, pin_memory=True)
     clear_loader = DataLoader(test_clear_ds, batch_size=args.batch_size, shuffle=False, num_workers=0 if preload else 2)
-    smoke_loader = DataLoader(test_smoke_ds, batch_size=args.batch_size, shuffle=False, num_workers=0 if preload else 2)
 
     print(f"Train windows: {len(train_ds)} ({train_years}) | Test windows: {len(test_clear_ds)} ({test_years})")
 
@@ -443,17 +466,22 @@ def main() -> None:
     clear_rows, smoke_rows, blind_rows = [], [], []
     qual_preds: Dict[str, List[np.ndarray]] = {}
     for name, mdl, is_sf, z_sm in models_spec:
-        rc, _ = evaluate_model(name, mdl, clear_loader, device, is_satfire=is_sf, zero_smoke=z_sm)
-        rs, preds = evaluate_model(name, mdl, smoke_loader, device, is_satfire=is_sf, zero_smoke=z_sm)
-        rb, _ = evaluate_model(name, mdl, clear_loader, device, is_satfire=is_sf, zero_smoke=z_sm, blind_last_k=2)
+        rc, _ = evaluate_model(name, mdl, clear_loader, device, is_satfire=is_sf, zero_smoke=z_sm, eval_smoke_rate=0.0)
+        rs, preds = evaluate_model(name, mdl, clear_loader, device, is_satfire=is_sf, zero_smoke=z_sm, eval_smoke_rate=args.smoke_rate)
+        rb, _ = evaluate_model(name, mdl, clear_loader, device, is_satfire=is_sf, zero_smoke=z_sm, eval_smoke_rate=0.0, blind_last_k=2)
         clear_rows.append(rc)
         smoke_rows.append(rs)
         blind_rows.append(rb)
         qual_preds[name] = preds
 
-    qual_batch = next(iter(smoke_loader))
+    qual_batch = dict(next(iter(clear_loader)))
+    qual_goes, qual_smoke = apply_smoke_mask_eval(qual_batch["goes_seq"], qual_batch["smoke_seq"], args.smoke_rate, seed_offset=0)
+    qual_batch["goes_seq"] = qual_goes
+    qual_batch["smoke_seq"] = qual_smoke
+
     out_dir = Path(args.out_dir)
     save_outputs(out_dir, clear_rows, smoke_rows, blind_rows, qual_batch, qual_preds)
+    torch.save({"model": satfire_full.state_dict(), "args": vars(args)}, out_dir / "best_satfire_wm_2021.pt")
     print("\n" + (out_dir / "benchmark_table.md").read_text(encoding="utf-8"))
     print(f"\nSaved all benchmark results to: {out_dir.resolve()}")
 
