@@ -37,6 +37,8 @@ forward.png
 *.h5
 *.hdf5
 *.rrd
+*.zip
+Fire/satfire_wildfirespreadts_results/
 **/checkpoints/
 **/onnx_exports/
 **/data/
