@@ -119,6 +119,23 @@ def seg_bce_dice_loss(logits: torch.Tensor, target: torch.Tensor) -> torch.Tenso
     return bce + 0.5 * dice
 
 
+def apply_blind_gap_aug(
+    goes_seq: torch.Tensor, smoke_seq: torch.Tensor, prob: float = 0.30
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fairly blind the last 1-2 timesteps on 30% of training samples across all models."""
+    goes_aug = goes_seq.clone()
+    smoke_aug = smoke_seq.clone()
+    b, t = goes_aug.shape[:2]
+    if t < 3:
+        return goes_aug, smoke_aug
+    for i in range(b):
+        if torch.rand(1).item() < prob:
+            k = 1 if torch.rand(1).item() < 0.5 else 2
+            goes_aug[i, -k:] = 0.0
+            smoke_aug[i, -k:] = 1.0
+    return goes_aug, smoke_aug
+
+
 def train_baseline(model: nn.Module, loader: DataLoader, epochs: int, device: torch.device, use_amp: bool) -> None:
     model.to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=4e-4, weight_decay=1e-4)
@@ -129,8 +146,7 @@ def train_baseline(model: nn.Module, loader: DataLoader, epochs: int, device: to
         tot = 0.0
         for batch in loader:
             static_ctx = batch["static_ctx"].to(device)
-            goes_seq = batch["goes_seq"].to(device)
-            smoke_seq = batch["smoke_seq"].to(device)
+            goes_seq, smoke_seq = apply_blind_gap_aug(batch["goes_seq"].to(device), batch["smoke_seq"].to(device))
             wind_seq = batch["wind_seq"].to(device)
             active_gt = batch["active_gt"].to(device)
             burned_gt = batch["burned_gt"].to(device)
@@ -161,8 +177,9 @@ def train_satfire(model: SatFireJEPAWorldModel, loader: DataLoader, epochs: int,
         tot = 0.0
         for batch in loader:
             static_ctx = batch["static_ctx"].to(device)
-            goes_seq = batch["goes_seq"].to(device)
-            smoke_seq = torch.zeros_like(batch["smoke_seq"]).to(device) if zero_smoke else batch["smoke_seq"].to(device)
+            goes_seq, smoke_aug = apply_blind_gap_aug(batch["goes_seq"].to(device), batch["smoke_seq"].to(device))
+            smoke_seq = torch.zeros_like(smoke_aug) if zero_smoke else smoke_aug
+            loss_smoke = None if zero_smoke else smoke_seq
             action_seq = batch["action_seq"].to(device)
             wind_seq = batch["wind_seq"].to(device)
             active_gt = batch["active_gt"].to(device)
@@ -171,7 +188,7 @@ def train_satfire(model: SatFireJEPAWorldModel, loader: DataLoader, epochs: int,
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=use_amp and device.type == "cuda"):
                 out = model.forward_sequence(static_ctx, goes_seq, smoke_seq, action_seq, wind_seq)
-                loss, _ = crit(out, active_gt, burned_gt, goes_seq)
+                loss, _ = crit(out, active_gt, burned_gt, goes_seq, smoke_mask=loss_smoke)
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer=opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -192,6 +209,7 @@ def evaluate_model(
     device: torch.device,
     is_satfire: bool = False,
     zero_smoke: bool = False,
+    blind_last_k: int = 0,
 ) -> Tuple[Dict[str, float], List[np.ndarray]]:
     if model is not None:
         model.eval()
@@ -205,15 +223,19 @@ def evaluate_model(
 
     for b_idx, batch in enumerate(loader):
         static_ctx = batch["static_ctx"].to(device)
-        goes_seq = batch["goes_seq"].to(device)
-        smoke_seq = torch.zeros_like(batch["smoke_seq"]).to(device) if zero_smoke else batch["smoke_seq"].to(device)
+        goes_seq = batch["goes_seq"].to(device).clone()
+        smoke_seq = torch.zeros_like(batch["smoke_seq"]).to(device) if zero_smoke else batch["smoke_seq"].to(device).clone()
+        if blind_last_k > 0 and goes_seq.shape[1] > blind_last_k:
+            goes_seq[:, -blind_last_k:] = 0.0
+            if not zero_smoke:
+                smoke_seq[:, -blind_last_k:] = 1.0
+
         action_seq = batch["action_seq"].to(device)
         wind_seq = batch["wind_seq"].to(device)
         active_gt = batch["active_gt"].to(device)
         burned_gt = batch["burned_gt"].to(device)
 
         if model is None:
-            # Persistence: upsample GOES 8x8 -> 64x64
             b, t = goes_seq.shape[:2]
             g_up = F.interpolate(goes_seq.view(b * t, 1, 8, 8), size=(64, 64), mode="bilinear", align_corners=False)
             act_prob = torch.clamp(g_up.view(b, t, 1, 64, 64) * 1.8, 0.0, 1.0)
@@ -231,19 +253,26 @@ def evaluate_model(
         if b_idx == 0:
             sample_preds = [burn_prob[i, -1, 0].cpu().numpy() for i in range(min(3, burn_prob.shape[0]))]
 
-        act_pred = (act_prob > 0.45).float()
-        burn_pred = (burn_prob > 0.50).float()
+        # Score blind future window when blind_last_k > 0, else full sequence
+        s_slice = slice(-blind_last_k, None) if blind_last_k > 0 else slice(None)
+        act_p_eval = act_prob[:, s_slice]
+        burn_p_eval = burn_prob[:, s_slice]
+        act_g_eval = active_gt[:, s_slice]
+        burn_g_eval = burned_gt[:, s_slice]
 
-        act_tp += float((act_pred * active_gt).sum().item())
-        act_fp += float((act_pred * (1.0 - active_gt)).sum().item())
-        act_fn += float(((1.0 - act_pred) * active_gt).sum().item())
+        act_pred = (act_p_eval > 0.45).float()
+        burn_pred = (burn_p_eval > 0.50).float()
 
-        burn_tp += float((burn_pred * burned_gt).sum().item())
-        burn_fp += float((burn_pred * (1.0 - burned_gt)).sum().item())
-        burn_fn += float(((1.0 - burn_pred) * burned_gt).sum().item())
+        act_tp += float((act_pred * act_g_eval).sum().item())
+        act_fp += float((act_pred * (1.0 - act_g_eval)).sum().item())
+        act_fn += float(((1.0 - act_pred) * act_g_eval).sum().item())
 
-        prob_list.append(burn_prob[:, -1].cpu().numpy().ravel())
-        gt_list.append(burned_gt[:, -1].cpu().numpy().ravel())
+        burn_tp += float((burn_pred * burn_g_eval).sum().item())
+        burn_fp += float((burn_pred * (1.0 - burn_g_eval)).sum().item())
+        burn_fn += float(((1.0 - burn_pred) * burn_g_eval).sum().item())
+
+        prob_list.append(burn_p_eval[:, -1].cpu().numpy().ravel())
+        gt_list.append(burn_g_eval[:, -1].cpu().numpy().ravel())
 
     elapsed_ms = (time.perf_counter() - t_start) * 1000.0 / max(1, n_frames)
     act_f1 = (2.0 * act_tp) / max(1e-6, 2.0 * act_tp + act_fp + act_fn)
@@ -275,49 +304,51 @@ def save_outputs(
     out_dir: Path,
     clear_rows: List[Dict],
     smoke_rows: List[Dict],
+    blind_rows: List[Dict],
     qual_batch: Dict[str, torch.Tensor],
     qual_preds: Dict[str, List[np.ndarray]],
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    results = {"clear_sky_2021": clear_rows, "heavy_smoke_35pct_2021": smoke_rows}
+    results = {
+        "clear_sky_2021": clear_rows,
+        "heavy_smoke_35pct_2021": smoke_rows,
+        "blind_orbital_gap_2day_2021": blind_rows,
+    }
     with open(out_dir / "benchmark_results.json", "w", encoding="utf-8") as f:
         json.dump(results, f, indent=2)
 
     lines = [
         "# WildfireSpreadTS (Held-Out 2021 US Wildfires) Benchmark",
         "",
-        "| Model | Params | Clear Burned IoU | Clear AUPRC | Heavy-Smoke Burned IoU | Heavy-Smoke Active F1 | Heavy-Smoke AUPRC | Latency (ms/frame) |",
+        "| Model | Params | Clear Burned IoU | Heavy-Smoke Burned IoU | Heavy-Smoke Active F1 | 2-Day Blind Burned IoU | 2-Day Blind AUPRC | Latency (ms/frame) |",
         "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    for rc, rs in zip(clear_rows, smoke_rows):
+    for rc, rs, rb in zip(clear_rows, smoke_rows, blind_rows):
         lines.append(
-            f"| {rc['model']} | {rc['params']:,} | {rc['burned_iou']:.4f} | {rc['auprc']:.4f} | "
-            f"**{rs['burned_iou']:.4f}** | {rs['active_f1']:.4f} | {rs['auprc']:.4f} | {rs['latency_ms_per_frame']:.2f} |"
+            f"| {rc['model']} | {rc['params']:,} | {rc['burned_iou']:.4f} | "
+            f"**{rs['burned_iou']:.4f}** | {rs['active_f1']:.4f} | **{rb['burned_iou']:.4f}** | {rb['auprc']:.4f} | {rs['latency_ms_per_frame']:.2f} |"
         )
     (out_dir / "benchmark_table.md").write_text("\n".join(lines), encoding="utf-8")
 
-    # Bar comparison figure
-    fig, axes = plt.subplots(1, 2, figsize=(12.5, 4.8), dpi=150)
+    # 3-panel comparison figure
+    fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.8), dpi=150)
     names = [r["model"] for r in clear_rows]
     x = np.arange(len(names))
-    w = 0.35
-    axes[0].bar(x - w / 2, [r["burned_iou"] for r in clear_rows], width=w, color="#3b82f6", label="Clear Sky (0% Occlusion)")
-    axes[0].bar(x + w / 2, [r["burned_iou"] for r in smoke_rows], width=w, color="#f97316", label="Heavy Smoke (35% Occlusion)")
-    axes[0].set_xticks(x)
-    axes[0].set_xticklabels(names, rotation=18, ha="right", fontsize=8.5)
-    axes[0].set_ylabel("Burned Area IoU (Higher Better)")
-    axes[0].set_title("(a) Held-Out 2021 US Wildfires: Burned IoU")
-    axes[0].grid(axis="y", alpha=0.3)
-    axes[0].legend(fontsize=8.5)
+    w = 0.26
 
-    axes[1].bar(x - w / 2, [r["auprc"] for r in clear_rows], width=w, color="#10b981", label="Clear Sky AUPRC")
-    axes[1].bar(x + w / 2, [r["auprc"] for r in smoke_rows], width=w, color="#a855f7", label="Heavy Smoke AUPRC")
-    axes[1].set_xticks(x)
-    axes[1].set_xticklabels(names, rotation=18, ha="right", fontsize=8.5)
-    axes[1].set_ylabel("AUPRC (Higher Better)")
-    axes[1].set_title("(b) Held-Out 2021 US Wildfires: AUPRC")
-    axes[1].grid(axis="y", alpha=0.3)
-    axes[1].legend(fontsize=8.5)
+    for ax, metric, title in zip(
+        axes,
+        ["burned_iou", "active_f1", "auprc"],
+        ["(a) Burned Area IoU", "(b) Active Fire F1", "(c) AUPRC (Precision-Recall)"],
+    ):
+        ax.bar(x - w, [r[metric] for r in clear_rows], width=w, color="#3b82f6", label="Clear Sky (0%)")
+        ax.bar(x, [r[metric] for r in smoke_rows], width=w, color="#f97316", label="Heavy Smoke (35%)")
+        ax.bar(x + w, [r[metric] for r in blind_rows], width=w, color="#8b5cf6", label="2-Day Blind Gap")
+        ax.set_xticks(x)
+        ax.set_xticklabels(names, rotation=20, ha="right", fontsize=8.5)
+        ax.set_title(title)
+        ax.grid(axis="y", alpha=0.3)
+        ax.legend(fontsize=8)
 
     plt.tight_layout()
     fig.savefig(out_dir / "benchmark_comparison.png", dpi=150)
@@ -355,9 +386,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--train-years", type=str, default="2018,2019,2020")
     p.add_argument("--test-years", type=str, default="2021")
     p.add_argument("--seq-len", type=int, default=5)
-    p.add_argument("--max-train", type=int, default=600)
-    p.add_argument("--max-test", type=int, default=200)
-    p.add_argument("--epochs", type=int, default=12)
+    p.add_argument("--max-train", type=int, default=900)
+    p.add_argument("--max-test", type=int, default=250)
+    p.add_argument("--epochs", type=int, default=16)
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--smoke-rate", type=float, default=0.35)
     p.add_argument("--no-preload-ram", action="store_true")
@@ -409,18 +440,20 @@ def main() -> None:
         ("SatFire-WM (Full)", satfire_full, True, False),
     ]
 
-    clear_rows, smoke_rows = [], []
+    clear_rows, smoke_rows, blind_rows = [], [], []
     qual_preds: Dict[str, List[np.ndarray]] = {}
     for name, mdl, is_sf, z_sm in models_spec:
         rc, _ = evaluate_model(name, mdl, clear_loader, device, is_satfire=is_sf, zero_smoke=z_sm)
         rs, preds = evaluate_model(name, mdl, smoke_loader, device, is_satfire=is_sf, zero_smoke=z_sm)
+        rb, _ = evaluate_model(name, mdl, clear_loader, device, is_satfire=is_sf, zero_smoke=z_sm, blind_last_k=2)
         clear_rows.append(rc)
         smoke_rows.append(rs)
+        blind_rows.append(rb)
         qual_preds[name] = preds
 
     qual_batch = next(iter(smoke_loader))
     out_dir = Path(args.out_dir)
-    save_outputs(out_dir, clear_rows, smoke_rows, qual_batch, qual_preds)
+    save_outputs(out_dir, clear_rows, smoke_rows, blind_rows, qual_batch, qual_preds)
     print("\n" + (out_dir / "benchmark_table.md").read_text(encoding="utf-8"))
     print(f"\nSaved all benchmark results to: {out_dir.resolve()}")
 

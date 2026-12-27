@@ -66,7 +66,7 @@ def main() -> None:
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=args.amp and device.type == "cuda"):
                 out = model.forward_sequence(static_ctx, goes_seq, smoke_seq, action_seq, wind_seq)
-                loss, _ = criterion(out, active_gt, burned_gt, goes_seq)
+                loss, _ = criterion(out, active_gt, burned_gt, goes_seq, smoke_mask=smoke_seq)
 
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
@@ -90,7 +90,7 @@ def main() -> None:
                 burned_gt = batch["burned_gt"].to(device)
 
                 out = model.forward_sequence(static_ctx, goes_seq, smoke_seq, action_seq, wind_seq, deterministic=True)
-                loss, _ = criterion(out, active_gt, burned_gt, goes_seq)
+                loss, _ = criterion(out, active_gt, burned_gt, goes_seq, smoke_mask=smoke_seq)
                 val_loss += float(loss.item())
                 pred = (torch.sigmoid(out["burned_logits"]) > 0.5).float()
                 inter = (pred * burned_gt).sum()

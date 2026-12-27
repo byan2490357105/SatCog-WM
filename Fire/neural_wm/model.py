@@ -57,9 +57,10 @@ class MultiScaleAssimilationEncoder(nn.Module):
         smoke_up = F.interpolate(smoke_mask, size=h_prev.shape[-2:], mode="nearest")
 
         g_feat = self.goes_enc(goes_up)
-        gamma_beta = self.film_net(1.0 - smoke_up)
+        obs_vis = 1.0 - smoke_up
+        gamma_beta = self.film_net(obs_vis)
         gamma, beta = torch.chunk(gamma_beta, 2, dim=1)
-        g_mod = g_feat * (1.0 + torch.tanh(gamma)) + beta * (1.0 - smoke_up)
+        g_mod = (g_feat * (1.0 + torch.tanh(gamma)) + beta) * (0.15 + 0.85 * obs_vis)
 
         fused = self.post_net(torch.cat([h_prev, s_feat, g_mod], dim=1))
         mu, logvar = torch.chunk(self.stats(fused), 2, dim=1)
@@ -124,9 +125,9 @@ class SpottingAwareCounterfactualTransition(nn.Module):
 
 
 class PhysicalProbeHead(nn.Module):
-    """Decodes 16x16 latent state to 64x64 active/burned probabilities & 8x8 GOES prediction."""
+    """Decodes 16x16 latent state + 64x64 static skip to 64x64 active/burned probs & 8x8 GOES."""
 
-    def __init__(self, latent_ch: int = 64, hidden_ch: int = 96) -> None:
+    def __init__(self, latent_ch: int = 64, hidden_ch: int = 96, static_ch: int = 5) -> None:
         super().__init__()
         self.up = nn.Sequential(
             nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False),
@@ -134,6 +135,8 @@ class PhysicalProbeHead(nn.Module):
             nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False),
             ConvBlock(64, 32),
         )
+        self.static_skip = ConvBlock(static_ch, 16)
+        self.refine = ConvBlock(32 + 16, 32)
         self.fire_head = nn.Conv2d(32, 2, kernel_size=1)  # [active_fire_logit, burned_logit]
         self.goes_head = nn.Sequential(
             nn.AvgPool2d(kernel_size=2, stride=2),  # 16x16 -> 8x8
@@ -141,8 +144,15 @@ class PhysicalProbeHead(nn.Module):
             nn.Conv2d(32, 1, kernel_size=1),
         )
 
-    def forward(self, h: torch.Tensor, z: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(
+        self,
+        h: torch.Tensor,
+        z: torch.Tensor,
+        static_ctx: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         feat = self.up(torch.cat([h, z], dim=1))
+        if static_ctx is not None:
+            feat = self.refine(torch.cat([feat, self.static_skip(static_ctx)], dim=1))
         logits = self.fire_head(feat)
         active_logit = logits[:, 0:1]
         burned_logit = logits[:, 1:2]
@@ -159,7 +169,7 @@ class SatFireJEPAWorldModel(nn.Module):
         self.hidden_ch = hidden_ch
         self.encoder = MultiScaleAssimilationEncoder(static_ch, latent_ch, hidden_ch)
         self.transition = SpottingAwareCounterfactualTransition(latent_ch, hidden_ch, action_ch=2)
-        self.probe = PhysicalProbeHead(latent_ch, hidden_ch)
+        self.probe = PhysicalProbeHead(latent_ch, hidden_ch, static_ch)
 
     @staticmethod
     def reparameterize(mu: torch.Tensor, logvar: torch.Tensor, deterministic: bool = False) -> torch.Tensor:
@@ -211,7 +221,7 @@ class SatFireJEPAWorldModel(nn.Module):
             h_next, mu_prior, logvar_prior = self.transition(
                 h, z_post, s_feat, action_seq[:, t], wind_seq[:, t]
             )
-            act_l, burn_l, g_pred = self.probe(h, z_post)
+            act_l, burn_l, g_pred = self.probe(h_next, z_post, static_ctx)
 
             if t == 0:
                 mu_p0 = torch.zeros_like(mu_post)
@@ -264,7 +274,7 @@ class SatFireJEPAWorldModel(nn.Module):
         for t in range(action_seq.shape[1]):
             h, mu_p, lv_p = self.transition(h, z, s_feat, action_seq[:, t], wind_seq[:, t])
             z = self.reparameterize(mu_p, lv_p, deterministic=deterministic)
-            _, burn_l, _ = self.probe(h, z)
+            _, burn_l, _ = self.probe(h, z, static_ctx)
             burned_probs.append(torch.sigmoid(burn_l))
         return {"burned_probs": torch.stack(burned_probs, dim=1)}
 
@@ -275,7 +285,7 @@ class SatFireJEPAWorldModel(nn.Module):
 class SatFireJEPALoss(nn.Module):
     """Combined KL + Physical Probe (BCE+Dice) + GOES Consistency + Counterfactual Sensitivity Loss."""
 
-    def __init__(self, kl_weight: float = 0.05, free_bits: float = 0.1) -> None:
+    def __init__(self, kl_weight: float = 0.015, free_bits: float = 0.1) -> None:
         super().__init__()
         self.kl_weight = kl_weight
         self.free_bits = free_bits
@@ -293,11 +303,18 @@ class SatFireJEPALoss(nn.Module):
         active_gt: torch.Tensor,
         burned_gt: torch.Tensor,
         goes_obs: torch.Tensor,
+        smoke_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         bce_act = F.binary_cross_entropy_with_logits(out["active_logits"], active_gt)
+        dice_act = self._dice_loss(out["active_logits"], active_gt)
         bce_burn = F.binary_cross_entropy_with_logits(out["burned_logits"], burned_gt)
         dice_burn = self._dice_loss(out["burned_logits"], burned_gt)
-        goes_mse = F.mse_loss(out["goes_preds"], goes_obs)
+
+        if smoke_mask is not None:
+            valid = 1.0 - smoke_mask
+            goes_mse = (((out["goes_preds"] - goes_obs) ** 2) * valid).sum() / (valid.sum() + 1e-6)
+        else:
+            goes_mse = F.mse_loss(out["goes_preds"], goes_obs)
 
         var_post = torch.exp(out["logvar_post"])
         var_prior = torch.exp(out["logvar_prior"])
@@ -308,7 +325,7 @@ class SatFireJEPALoss(nn.Module):
         )
         kl_loss = torch.clamp(kl_elem.mean(dim=(2, 3, 4)), min=self.free_bits).mean()
 
-        total = bce_act + bce_burn + 0.5 * dice_burn + 0.4 * goes_mse + self.kl_weight * kl_loss
+        total = (bce_act + 0.5 * dice_act) + 1.5 * (bce_burn + 0.5 * dice_burn) + 0.2 * goes_mse + self.kl_weight * kl_loss
         logs = {
             "loss_total": float(total.item()),
             "loss_burn": float((bce_burn + 0.5 * dice_burn).item()),
@@ -341,7 +358,7 @@ class OnnxStepWrapper(nn.Module):
         h_next, mu_prior_next, logvar_prior_next = self.wm.transition(
             h_prev, z_post, s_feat, action_eff, wind_vec
         )
-        act_l, burn_l, goes_pred = self.wm.probe(h_prev, z_post)
+        act_l, burn_l, goes_pred = self.wm.probe(h_next, z_post, static_ctx)
         surprise = self.wm.compute_surprise(mu_post, logvar_post, mu_prior_prev, logvar_prior_prev)
         return (
             h_next,
