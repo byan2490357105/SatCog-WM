@@ -93,9 +93,9 @@ class SpottingAwareCounterfactualTransition(nn.Module):
             ConvBlock(latent_ch + 32, 48, dilation=2),
             ConvBlock(48, hidden_ch, dilation=3),
         )
-        # ConvGRU update over deterministic spatial state h_t.
-        self.gru_gates = nn.Conv2d(hidden_ch * 2, hidden_ch * 2, kernel_size=3, padding=1)
-        self.gru_cand = nn.Conv2d(hidden_ch * 2, hidden_ch, kernel_size=3, padding=1)
+        # ConvLSTM additive long-term cell-state highway (split 96ch -> 48ch h_fast + 48ch c_mem).
+        self.mem_ch = hidden_ch // 2
+        self.lstm_gates = nn.Conv2d(self.mem_ch + hidden_ch, 4 * self.mem_ch, kernel_size=3, padding=1)
         self.prior_stats = nn.Conv2d(hidden_ch, latent_ch * 2, kernel_size=1)
 
     def forward(
@@ -117,10 +117,11 @@ class SpottingAwareCounterfactualTransition(nn.Module):
         spot_drive = self.spot_conv(torch.cat([z_prev, w_emb], dim=1))
         drive = surf_drive + 0.5 * spot_drive
 
-        gates = torch.sigmoid(self.gru_gates(torch.cat([h_prev, drive], dim=1)))
-        z_gate, r_gate = torch.chunk(gates, 2, dim=1)
-        cand = torch.tanh(self.gru_cand(torch.cat([r_gate * h_prev, drive], dim=1)))
-        h_next = (1.0 - z_gate) * h_prev + z_gate * cand
+        h_fast, c_mem = torch.chunk(h_prev, 2, dim=1)
+        i_g, f_g, o_g, g_g = torch.chunk(self.lstm_gates(torch.cat([h_fast, drive], dim=1)), 4, dim=1)
+        c_next = torch.sigmoid(f_g + 1.0) * c_mem + torch.sigmoid(i_g) * torch.tanh(g_g)
+        h_fast_next = torch.sigmoid(o_g) * torch.tanh(c_next)
+        h_next = torch.cat([h_fast_next, c_next], dim=1)
 
         mu_prior, logvar_prior = torch.chunk(self.prior_stats(h_next), 2, dim=1)
         logvar_prior = torch.clamp(logvar_prior, min=-6.0, max=-1.0)
