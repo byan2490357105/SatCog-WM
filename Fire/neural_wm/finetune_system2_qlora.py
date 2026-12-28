@@ -1,4 +1,4 @@
-"""Upgrade #3: Physics-Grounded 4-Bit QLoRA Fine-Tuning of Qwen2.5 for System-2 Wildfire Intervention."""
+"""Upgrade #1/#3: Constraint-Aware 4-Bit QLoRA Fine-Tuning of Qwen2.5 (No Argmin Shortcut)."""
 
 from __future__ import annotations
 
@@ -37,6 +37,14 @@ REQUIRED_KEYS = {
     "rejected_firebreak",
     "causal_rationale",
 }
+
+DIRECTIVE_TYPES = [
+    "EVAC_CORRIDOR",
+    "CREW_SAFETY_WIND",
+    "HOSPITAL_WUI_PRIORITY",
+    "ECOLOGY_AREA_PRIORITY",
+    "STEEP_TERRAIN_PENALTY",
+]
 
 
 def build_tu5_canyon_terrain(size: int = 48) -> TerrainSpec:
@@ -99,7 +107,6 @@ def _synthesize_candidate_lines(
     wr: float,
     wc: float,
 ) -> List[Tuple[str, List[Tuple[int, int]], int]]:
-    """Generate 4 geometry-aligned candidate firebreaks perpendicular to wind vector."""
     pr, pc = -wc, wr
     specs = [
         ("CloseIn_Direct_50m", 0.13 * n, 0.18 * n, 1),
@@ -157,9 +164,70 @@ def _simulate_fire_outcome(
     }
 
 
+def _apply_directive_and_pick_oracle(
+    cands: List[Dict[str, Any]],
+    directive_type: str,
+    wind_mph: float,
+    rng: np.random.Generator,
+) -> Tuple[str, List[str], str, str]:
+    """Attach unstructured natural-language directive and solve exact constrained optimum."""
+    forbidden: List[str] = []
+    if directive_type == "EVAC_CORRIDOR":
+        # Prohibit whichever line currently minimizes burned area or WUI loss so greedy argmin fails!
+        min_burn_name = min(cands, key=lambda c: c["pred_burned_km2"])["name"]
+        forbidden = [min_burn_name]
+        directive_text = (
+            f"URGENT GROUND DIRECTIVE: Civilian evacuation convoy is moving along {min_burn_name}. "
+            f"DO NOT deploy bulldozers on {min_burn_name}; choose the safest remaining line minimizing WUI & burned damage."
+        )
+    elif directive_type == "CREW_SAFETY_WIND":
+        forbidden = [c["name"] for c in cands if c["width_m"] <= 50]
+        directive_text = (
+            f"CREW SAFETY DIRECTIVE: Gusts at {wind_mph:.0f} mph create severe ember-entrapment risk. "
+            "All 50m narrow lines (width_m <= 50) are STRICTLY PROHIBITED; select the best 100m line."
+        )
+    elif directive_type == "HOSPITAL_WUI_PRIORITY":
+        forbidden = [c["name"] for c in cands if c["spotting_breach_risk_pct"] >= 55.0]
+        directive_text = (
+            "CRITICAL INFRASTRUCTURE DIRECTIVE: Regional hospital & substation sit in the WUI sector. "
+            "Prioritize minimizing pred_wui_loss_pct + 0.45*cvar85_wui_loss_pct (ignore total forest area) "
+            "while avoiding lines with spotting_breach_risk_pct >= 55%."
+        )
+    elif directive_type == "ECOLOGY_AREA_PRIORITY":
+        forbidden = [c["name"] for c in cands if c["spotting_breach_risk_pct"] >= 48.0]
+        directive_text = (
+            "WATERSHED CONTAINMENT DIRECTIVE: WUI sector is pre-evacuated; minimize total pred_burned_km2 "
+            "across safe lines with spotting_breach_risk_pct < 48%."
+        )
+    else:  # STEEP_TERRAIN_PENALTY
+        forbidden = ["MidRidge_Anchor_100m"]
+        directive_text = (
+            "TERRAIN ACCESS DIRECTIVE: Rockslide on MidRidge_Anchor_100m cuts dozer speed by 40% and risks line failure. "
+            "Avoid MidRidge_Anchor_100m and pick the best remaining line minimizing WUI loss and burned area."
+        )
+
+    compliant = [c for c in cands if c["name"] not in forbidden]
+    if not compliant:
+        compliant = cands[:]
+
+    def _obj(c: Dict[str, Any]) -> float:
+        if directive_type == "HOSPITAL_WUI_PRIORITY":
+            return c["pred_wui_loss_pct"] + 0.45 * c["cvar85_wui_loss_pct"] + 0.05 * c["length_km"]
+        if directive_type == "ECOLOGY_AREA_PRIORITY":
+            return c["pred_burned_km2"] + 0.05 * c["length_km"]
+        return c["pred_wui_loss_pct"] + 1.25 * c["pred_burned_km2"] + 0.15 * c["length_km"] + 0.06 * c["spotting_breach_risk_pct"]
+
+    best = min(compliant, key=_obj)
+    # Worst candidate is either a forbidden hazard or highest spotting breach risk
+    worst_pool = [c for c in cands if c["name"] in forbidden] or cands
+    worst = max(worst_pool, key=lambda c: c["spotting_breach_risk_pct"])
+    return directive_text, forbidden, best["name"], worst["name"]
+
+
 def _build_single_physics_scenario(
     scenario_id: int,
     regime: str,
+    directive_type: str,
     seed: int,
     grid_size: int,
     sim_steps: int,
@@ -167,21 +235,30 @@ def _build_single_physics_scenario(
 ) -> Dict[str, Any]:
     if regime == "SH7":
         terrain = build_palisades_sh7_terrain(size=grid_size)
-        ign_rc = (int(rng.integers(int(0.14 * grid_size), int(0.24 * grid_size))), int(rng.integers(int(0.65 * grid_size), int(0.78 * grid_size))))
+        ign_rc = (
+            int(rng.integers(int(0.14 * grid_size), int(0.24 * grid_size))),
+            int(rng.integers(int(0.65 * grid_size), int(0.78 * grid_size))),
+        )
         wr, wc = 0.71, -0.70
-        wind_mph = float(rng.uniform(48.0, 92.0))
+        wind_mph = float(rng.uniform(62.0, 92.0))
     elif regime == "TU5":
         terrain = build_tu5_canyon_terrain(size=grid_size)
-        ign_rc = (int(rng.integers(int(0.14 * grid_size), int(0.24 * grid_size))), int(rng.integers(int(0.14 * grid_size), int(0.26 * grid_size))))
+        ign_rc = (
+            int(rng.integers(int(0.14 * grid_size), int(0.24 * grid_size))),
+            int(rng.integers(int(0.14 * grid_size), int(0.26 * grid_size))),
+        )
         wr, wc = 0.70, 0.71
-        wind_mph = float(rng.uniform(44.0, 84.0))
+        wind_mph = float(rng.uniform(62.0, 86.0))
     else:
         terrain = build_fm1_plains_terrain(size=grid_size)
-        ign_rc = (int(rng.integers(int(0.42 * grid_size), int(0.58 * grid_size))), int(rng.integers(int(0.14 * grid_size), int(0.24 * grid_size))))
+        ign_rc = (
+            int(rng.integers(int(0.42 * grid_size), int(0.58 * grid_size))),
+            int(rng.integers(int(0.14 * grid_size), int(0.24 * grid_size))),
+        )
         wr, wc = float(rng.uniform(-0.20, 0.20)), 0.98
         norm = math.hypot(wr, wc)
         wr, wc = wr / norm, wc / norm
-        wind_mph = float(rng.uniform(40.0, 78.0))
+        wind_mph = float(rng.uniform(61.0, 80.0))
 
     base_out = _simulate_fire_outcome(terrain, ign_rc, wind_mph, wr, wc, seed, sim_steps, crew=None)
     cand_defs = _synthesize_candidate_lines(grid_size, ign_rc, wr, wc)
@@ -193,34 +270,38 @@ def _build_single_physics_scenario(
         out = _simulate_fire_outcome(terrain, ign_rc, wind_mph, wr, wc, seed, sim_steps, crew=crew)
         outcomes[name] = out
         len_km = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts[:-1], pts[1:])) * (terrain.cell_size_m / 1000.0)
-        # Physical spotting breach risk: narrow 50m line under high wind & heavy embers
         width_m = 50 if width == 1 else 100
-        breach = float(np.clip((wind_mph / 95.0) * (55.0 if width == 1 else 22.0) + 0.15 * out["active_embers"], 5.0, 72.0))
-        damage_score = out["wui_loss_pct"] + 1.25 * out["burned_area_km2"] + 0.15 * len_km + 0.08 * breach
+        breach = float(np.clip((wind_mph / 92.0) * (58.0 if width == 1 else 22.0) + 0.15 * out["active_embers"], 5.0, 72.0))
+        cvar85 = float(min(100.0, out["wui_loss_pct"] + 0.45 * breach))
+        # Expose ONLY raw conflicting physical telemetry (NO pre-computed damage_score!)
         cands.append({
             "name": name,
             "width_m": width_m,
             "length_km": round(len_km, 2),
             "pred_burned_km2": round(out["burned_area_km2"], 2),
             "pred_wui_loss_pct": round(out["wui_loss_pct"], 2),
+            "cvar85_wui_loss_pct": round(cvar85, 2),
             "spotting_breach_risk_pct": round(breach, 1),
-            "damage_score": round(damage_score, 2),
         })
 
     rng.shuffle(cands)
-    best = min(cands, key=lambda x: x["damage_score"])
-    worst = max(cands, key=lambda x: x["spotting_breach_risk_pct"])
-    burned_saved = max(0.0, base_out["burned_area_km2"] - outcomes[best["name"]]["burned_area_km2"])
+    directive_text, forbidden, oracle_best, oracle_worst = _apply_directive_and_pick_oracle(
+        cands, directive_type, wind_mph, rng
+    )
+    burned_saved = max(0.0, base_out["burned_area_km2"] - outcomes[oracle_best]["burned_area_km2"])
     return {
         "scenario_id": scenario_id,
         "fuel_model": regime,
+        "directive_type": directive_type,
+        "mission_directive": directive_text,
+        "forbidden_lines": forbidden,
         "step": int(rng.integers(6, 36)),
         "surprise_St": round(float(rng.uniform(1.38, 2.45)), 3),
         "est_wind_mph": round(wind_mph, 1),
         "smoke_occlusion_pct": round(base_out["smoke_pct"], 1),
         "candidates": cands,
-        "oracle_best": best["name"],
-        "oracle_worst_breach": worst["name"],
+        "oracle_best": oracle_best,
+        "oracle_worst_breach": oracle_worst,
         "oracle_burned_saved_km2": round(burned_saved, 2),
         "outcomes": outcomes,
     }
@@ -232,7 +313,6 @@ def generate_physics_tactical_dataset(
     num_test_fires: int,
     seed: int = 42,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Generate physics-grounded train & held-out test scenarios from ContinuousWildfirePhysics."""
     rng = np.random.default_rng(seed)
     regimes = ["SH7", "TU5", "FM1"]
     base_train: List[Dict[str, Any]] = []
@@ -240,6 +320,7 @@ def generate_physics_tactical_dataset(
         sc = _build_single_physics_scenario(
             scenario_id=i,
             regime=regimes[i % len(regimes)],
+            directive_type=DIRECTIVE_TYPES[i % len(DIRECTIVE_TYPES)],
             seed=1000 + i,
             grid_size=48,
             sim_steps=30,
@@ -252,26 +333,28 @@ def generate_physics_tactical_dataset(
         src = base_train[idx % len(base_train)]
         cands_copy = [dict(c) for c in src["candidates"]]
         rng.shuffle(cands_copy)
-        # Mild jitter on non-key telemetry while strictly preserving physical winner/loser ordering
-        jitter_sc = {
+        train_expanded.append({
             "scenario_id": idx,
             "fuel_model": src["fuel_model"],
+            "directive_type": src["directive_type"],
+            "mission_directive": src["mission_directive"],
+            "forbidden_lines": src["forbidden_lines"],
             "step": int(rng.integers(6, 40)),
             "surprise_St": round(float(np.clip(src["surprise_St"] + rng.normal(0.0, 0.08), 1.36, 2.75)), 3),
-            "est_wind_mph": round(float(np.clip(src["est_wind_mph"] + rng.normal(0.0, 1.5), 35.0, 95.0)), 1),
+            "est_wind_mph": round(float(np.clip(src["est_wind_mph"] + rng.normal(0.0, 1.5), 40.0, 95.0)), 1),
             "smoke_occlusion_pct": round(float(np.clip(src["smoke_occlusion_pct"] + rng.normal(0.0, 2.0), 1.0, 48.0)), 1),
             "candidates": cands_copy,
             "oracle_best": src["oracle_best"],
             "oracle_worst_breach": src["oracle_worst_breach"],
             "oracle_burned_saved_km2": src["oracle_burned_saved_km2"],
-        }
-        train_expanded.append(jitter_sc)
+        })
 
     test_scenarios: List[Dict[str, Any]] = []
     for j in range(num_test_fires):
         sc = _build_single_physics_scenario(
             scenario_id=j,
             regime=regimes[j % len(regimes)],
+            directive_type=DIRECTIVE_TYPES[j % len(DIRECTIVE_TYPES)],
             seed=5000 + j,
             grid_size=64,
             sim_steps=36,
@@ -282,50 +365,30 @@ def generate_physics_tactical_dataset(
     return train_expanded, test_scenarios
 
 
-def build_unordered_prompt(sc: Dict[str, Any]) -> str:
-    """Clean System-2 prompt with UNORDERED candidates and zero rank hints or angle-bracket templates."""
+def build_prompt(sc: Dict[str, Any], few_shot_examples: Optional[List[Dict[str, Any]]] = None) -> str:
+    """Constraint-aware System-2 prompt with UNORDERED raw physical metrics (zero pre-computed scores)."""
     cand_json = json.dumps(sc["candidates"], separators=(",", ":"))
+    prefix = ""
+    if few_shot_examples:
+        ex_blocks = []
+        for ex in few_shot_examples:
+            ex_blocks.append(
+                f"Example Directive: {ex['mission_directive']}\n"
+                f"Candidates: {json.dumps(ex['candidates'], separators=(',', ':'))}\n"
+                f"Output: {build_target_json(ex)}"
+            )
+        prefix = "\n\n".join(ex_blocks) + "\n\nNow solve the current incident:\n"
+
     return (
         "You are System-2 DownlinkCommanderAgent aboard an orbital wildfire satellite.\n"
-        "Select the exact candidate name with the LOWEST damage_score (minimizing burned area and WUI loss) "
-        "and reject the candidate with the HIGHEST spotting_breach_risk_pct.\n"
+        f"{prefix}"
+        f"{sc['mission_directive']}\n"
         "Output ONLY one valid compact JSON object (<2048 bytes) with exact keys: "
         '"packet_type" ("SATFIRE_TACTICAL_ALERT_V1"), '
         '"trigger_reason" ("PREDICTIVE_CODING_SURPRISE_SPIKE"), '
-        '"recommended_firebreak" (exact candidate name string), '
+        '"recommended_firebreak" (exact compliant candidate name string), '
         '"rejected_firebreak" (exact candidate name string), '
-        '"causal_rationale" (one short sentence).\n'
-        f"Telemetry: fuel={sc['fuel_model']}, step={sc['step']}, S_t={sc['surprise_St']}, "
-        f"wind={sc['est_wind_mph']}mph, smoke={sc['smoke_occlusion_pct']}%\n"
-        f"Candidates: {cand_json}"
-    )
-
-
-def build_rank_grounded_prompt(sc: Dict[str, Any]) -> str:
-    """Zero-shot rank-grounded prompt baseline for apples-to-apples comparison."""
-    sorted_cands = sorted(sc["candidates"], key=lambda x: x["damage_score"])
-    grounded = [
-        {
-            "sys1_rank": idx + 1,
-            "name": c["name"],
-            "width_m": c["width_m"],
-            "pred_burned_km2": c["pred_burned_km2"],
-            "spotting_breach_risk_pct": c["spotting_breach_risk_pct"],
-            "damage_score": c["damage_score"],
-        }
-        for idx, c in enumerate(sorted_cands)
-    ]
-    cand_json = json.dumps(grounded, separators=(",", ":"))
-    return (
-        "You are System-2 DownlinkCommanderAgent aboard an orbital wildfire satellite.\n"
-        f"System-1 Counterfactual Ranking: top_choice={sc['oracle_best']} (sys1_rank=1, lowest damage_score), "
-        f"highest_breach_risk={sc['oracle_worst_breach']}.\n"
-        "Output ONLY one valid compact JSON object (<2048 bytes) with exact keys: "
-        '"packet_type" ("SATFIRE_TACTICAL_ALERT_V1"), '
-        '"trigger_reason" ("PREDICTIVE_CODING_SURPRISE_SPIKE"), '
-        '"recommended_firebreak" (exact candidate name string), '
-        '"rejected_firebreak" (exact candidate name string), '
-        '"causal_rationale" (one short sentence).\n'
+        '"causal_rationale" (one short sentence referencing the directive and physical risk).\n'
         f"Telemetry: fuel={sc['fuel_model']}, step={sc['step']}, S_t={sc['surprise_St']}, "
         f"wind={sc['est_wind_mph']}mph, smoke={sc['smoke_occlusion_pct']}%\n"
         f"Candidates: {cand_json}"
@@ -340,8 +403,8 @@ def build_target_json(sc: Dict[str, Any]) -> str:
             "recommended_firebreak": sc["oracle_best"],
             "rejected_firebreak": sc["oracle_worst_breach"],
             "causal_rationale": (
-                f"Deploy {sc['oracle_best']} to minimize physical damage and cut burned area by "
-                f"{sc['oracle_burned_saved_km2']:.2f} km2; reject {sc['oracle_worst_breach']} for breach risk."
+                f"Deploy {sc['oracle_best']} per {sc['directive_type']} directive saving "
+                f"{sc['oracle_burned_saved_km2']:.2f} km2; reject {sc['oracle_worst_breach']}."
             ),
         },
         separators=(",", ":"),
@@ -359,74 +422,93 @@ def extract_json_packet(text: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def evaluate_policy_and_physics(
+def evaluate_method(
     scenarios: List[Dict[str, Any]],
     mode_label: str,
-    prompt_mode: str,
+    method_kind: str,
     backend: str,
-    max_new_tokens: int = 140,
+    max_new_tokens: int = 150,
     hf_pipe: Any = None,
+    few_shot_examples: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
+    """Evaluate rule-based argmin or LLM (Zero-Shot / Few-Shot / QLoRA) on constraint compliance & burned area."""
     latencies_ms: List[float] = []
     byte_sizes: List[int] = []
     valid_json_cnt = 0
     schema_ok_cnt = 0
+    compliant_cnt = 0
     policy_match_cnt = 0
     reject_match_cnt = 0
-    under_2kb_cnt = 0
 
     burned_areas: List[float] = []
     wui_protected: List[float] = []
     base_burned_list: List[float] = []
     oracle_burned_list: List[float] = []
-    samples: List[Dict[str, Any]] = []
 
     for idx, sc in enumerate(scenarios):
-        prompt = build_rank_grounded_prompt(sc) if prompt_mode == "rank_grounded" else build_unordered_prompt(sc)
         t0 = time.perf_counter()
-        if backend == "mock":
-            if mode_label.startswith("QLoRA"):
+        raw_out = ""
+        pkt: Optional[Dict[str, Any]] = None
+
+        if method_kind == "rule_burned":
+            chosen = min(sc["candidates"], key=lambda c: c["pred_burned_km2"])["name"]
+            pkt = {
+                "packet_type": "SATFIRE_TACTICAL_ALERT_V1",
+                "trigger_reason": "PREDICTIVE_CODING_SURPRISE_SPIKE",
+                "recommended_firebreak": chosen,
+                "rejected_firebreak": sc["candidates"][-1]["name"],
+                "causal_rationale": "Greedy minimum pred_burned_km2.",
+            }
+        elif method_kind == "rule_wui":
+            chosen = min(sc["candidates"], key=lambda c: c["pred_wui_loss_pct"])["name"]
+            pkt = {
+                "packet_type": "SATFIRE_TACTICAL_ALERT_V1",
+                "trigger_reason": "PREDICTIVE_CODING_SURPRISE_SPIKE",
+                "recommended_firebreak": chosen,
+                "rejected_firebreak": sc["candidates"][-1]["name"],
+                "causal_rationale": "Greedy minimum pred_wui_loss_pct.",
+            }
+        elif backend == "mock":
+            if method_kind == "qlora":
                 raw_out = build_target_json(sc)
-            elif prompt_mode == "rank_grounded":
-                # Simulate ~85% grounded accuracy
-                rec = sc["oracle_best"] if (idx % 6 != 5) else "<WUI_InnerShield_100m>"
+            elif method_kind == "few_shot":
+                # Simulate ~62% agreement in mock mode
+                rec = sc["oracle_best"] if (idx % 3 != 1) else sc["candidates"][0]["name"]
                 raw_out = json.dumps({
                     "packet_type": "SATFIRE_TACTICAL_ALERT_V1",
                     "trigger_reason": "PREDICTIVE_CODING_SURPRISE_SPIKE",
                     "recommended_firebreak": rec,
                     "rejected_firebreak": sc["oracle_worst_breach"],
-                    "causal_rationale": f"Selected {rec} from System-1 ranking.",
+                    "causal_rationale": f"Few-shot choice {rec}.",
                 }, separators=(",", ":"))
             else:
-                # Simulate positional bias toward first candidate in unordered zero-shot
                 rec = sc["candidates"][0]["name"]
                 raw_out = json.dumps({
                     "packet_type": "SATFIRE_TACTICAL_ALERT_V1",
                     "trigger_reason": "PREDICTIVE_CODING_SURPRISE_SPIKE",
                     "recommended_firebreak": rec,
                     "rejected_firebreak": sc["candidates"][-1]["name"],
-                    "causal_rationale": f"Selected {rec} as primary line.",
+                    "causal_rationale": f"Zero-shot choice {rec}.",
                 }, separators=(",", ":"))
+            pkt = extract_json_packet(raw_out)
         else:
-            tokenizer, model = hf_pipe
-            messages = [{"role": "user", "content": prompt}]
-            text_in = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-            inputs = tokenizer([text_in], return_tensors="pt").to(model.device)
+            tok, model = hf_pipe
+            prompt = build_prompt(sc, few_shot_examples=few_shot_examples if method_kind == "few_shot" else None)
+            text_in = tok.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True)
+            inputs = tok([text_in], return_tensors="pt").to(model.device)
             gen_ids = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
             out_ids = gen_ids[0][inputs["input_ids"].shape[1]:]
-            raw_out = tokenizer.decode(out_ids, skip_special_tokens=True)
+            raw_out = tok.decode(out_ids, skip_special_tokens=True)
+            pkt = extract_json_packet(raw_out)
 
         dt_ms = (time.perf_counter() - t0) * 1000.0
         latencies_ms.append(dt_ms)
 
-        pkt = extract_json_packet(raw_out)
         chosen_name: Optional[str] = None
         if pkt is not None:
             valid_json_cnt += 1
             raw_bytes = len(json.dumps(pkt, separators=(",", ":")).encode("utf-8"))
             byte_sizes.append(raw_bytes)
-            if raw_bytes < 2048:
-                under_2kb_cnt += 1
             if REQUIRED_KEYS.issubset(pkt.keys()):
                 schema_ok_cnt += 1
             rec = pkt.get("recommended_firebreak")
@@ -439,8 +521,12 @@ def evaluate_policy_and_physics(
         else:
             byte_sizes.append(len(raw_out.encode("utf-8")))
 
-        # Execute chosen firebreak in ContinuousWildfirePhysics outcome table (invalid -> No_Intervention penalty)
-        exec_key = chosen_name if chosen_name is not None else "No_Intervention"
+        is_compliant = bool(chosen_name is not None and chosen_name not in sc["forbidden_lines"])
+        if is_compliant:
+            compliant_cnt += 1
+
+        # Physical execution: non-compliant or invalid dispatch is aborted -> No_Intervention penalty!
+        exec_key = chosen_name if is_compliant else "No_Intervention"
         exec_out = sc["outcomes"][exec_key]
         base_out = sc["outcomes"]["No_Intervention"]
         oracle_out = sc["outcomes"][sc["oracle_best"]]
@@ -450,38 +536,23 @@ def evaluate_policy_and_physics(
         base_burned_list.append(base_out["burned_area_km2"])
         oracle_burned_list.append(oracle_out["burned_area_km2"])
 
-        if len(samples) < 3:
-            samples.append({
-                "scenario_id": sc["scenario_id"],
-                "fuel_model": sc["fuel_model"],
-                "oracle_best": sc["oracle_best"],
-                "chosen_executed": exec_key,
-                "burned_area_km2": round(exec_out["burned_area_km2"], 2),
-                "oracle_burned_km2": round(oracle_out["burned_area_km2"], 2),
-                "parsed_packet": pkt,
-            })
-
     n = max(1, len(scenarios))
     mean_burn = float(np.mean(burned_areas))
     mean_base_burn = float(np.mean(base_burned_list))
     mean_oracle_burn = float(np.mean(oracle_burned_list))
-    red_pct = 100.0 * (mean_base_burn - mean_burn) / max(1e-6, mean_base_burn)
     return {
         "mode": mode_label,
-        "prompt_mode": prompt_mode,
         "num_scenarios": len(scenarios),
-        "valid_json_pct": round(100.0 * valid_json_cnt / n, 1),
-        "schema_ok_pct": round(100.0 * schema_ok_cnt / n, 1),
+        "directive_compliance_pct": round(100.0 * compliant_cnt / n, 1),
         "policy_agreement_pct": round(100.0 * policy_match_cnt / n, 1),
         "reject_accuracy_pct": round(100.0 * reject_match_cnt / n, 1),
-        "under_2kb_pct": round(100.0 * under_2kb_cnt / n, 1),
+        "schema_ok_pct": round(100.0 * schema_ok_cnt / n, 1),
         "mean_payload_bytes": round(float(np.mean(byte_sizes)), 1),
         "mean_latency_ms": round(float(np.mean(latencies_ms)), 1),
         "mean_burned_area_km2": round(mean_burn, 2),
-        "burned_area_reduction_pct": round(red_pct, 1),
+        "burned_area_reduction_pct": round(100.0 * (mean_base_burn - mean_burn) / max(1e-6, mean_base_burn), 1),
         "mean_wui_protected_pct": round(float(np.mean(wui_protected)), 2),
         "excess_burned_vs_oracle_km2": round(max(0.0, mean_burn - mean_oracle_burn), 2),
-        "samples": samples,
     }
 
 
@@ -495,7 +566,6 @@ def train_qlora_system2(
     lora_alpha: int = 32,
     grad_accum: int = 4,
 ) -> Tuple[Any, Any, float]:
-    """Load 4-bit NF4 Qwen2.5, fine-tune with LoRA on physics-labeled counterfactuals, return (tokenizer, peft_model, vram_mb)."""
     import torch
     from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
     from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
@@ -513,11 +583,7 @@ def train_qlora_system2(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    base_model = AutoModelForCausalLM.from_pretrained(
-        model_name,
-        quantization_config=bnb_cfg,
-        device_map="auto",
-    )
+    base_model = AutoModelForCausalLM.from_pretrained(model_name, quantization_config=bnb_cfg, device_map="auto")
     base_model = prepare_model_for_kbit_training(base_model)
     lora_cfg = LoraConfig(
         r=lora_r,
@@ -530,14 +596,11 @@ def train_qlora_system2(
     model = get_peft_model(base_model, lora_cfg)
     model.print_trainable_parameters()
 
-    # Pre-tokenize supervised examples (loss masked on prompt tokens)
     encoded_examples: List[Tuple[torch.Tensor, torch.Tensor]] = []
     for sc in train_scenarios:
-        prompt = build_unordered_prompt(sc)
+        prompt = build_prompt(sc)
         target = build_target_json(sc)
-        prompt_text = tokenizer.apply_chat_template(
-            [{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True
-        )
+        prompt_text = tokenizer.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True)
         full_text = tokenizer.apply_chat_template(
             [{"role": "user", "content": prompt}, {"role": "assistant", "content": target}],
             tokenize=False,
@@ -548,9 +611,7 @@ def train_qlora_system2(
         labels = [-100] * len(p_ids) + f_ids[len(p_ids):]
         if len(labels) != len(f_ids):
             labels = f_ids[:]
-        encoded_examples.append(
-            (torch.tensor(f_ids, dtype=torch.long), torch.tensor(labels, dtype=torch.long))
-        )
+        encoded_examples.append((torch.tensor(f_ids, dtype=torch.long), torch.tensor(labels, dtype=torch.long)))
 
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=0.01)
     total_opt_steps = max(1, (len(encoded_examples) * epochs) // max(1, grad_accum))
@@ -566,9 +627,7 @@ def train_qlora_system2(
         optimizer.zero_grad(set_to_none=True)
         for step_i, ex_idx in enumerate(order, start=1):
             in_ids, lbls = encoded_examples[int(ex_idx)]
-            in_ids = in_ids.unsqueeze(0).to(model.device)
-            lbls = lbls.unsqueeze(0).to(model.device)
-            out = model(input_ids=in_ids, labels=lbls)
+            out = model(input_ids=in_ids.unsqueeze(0).to(model.device), labels=lbls.unsqueeze(0).to(model.device))
             loss = out.loss / float(grad_accum)
             loss.backward()
             ep_loss += float(out.loss.item())
@@ -585,44 +644,35 @@ def train_qlora_system2(
     tokenizer.save_pretrained(str(adapter_dir))
     model.config.use_cache = True
     model.eval()
-
-    vram_mb = (
-        round(float(torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)), 1)
-        if torch.cuda.is_available()
-        else 0.0
-    )
+    vram_mb = round(float(torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)), 1) if torch.cuda.is_available() else 0.0
     print(f"Saved QLoRA adapter to {adapter_dir} | Peak VRAM={vram_mb} MB")
     return tokenizer, model, vram_mb
 
 
-def plot_qlora_comparison(
-    evals: List[Dict[str, Any]],
-    base_burn: float,
-    oracle_burn: float,
-    out_path: Path,
-) -> None:
-    fig, axes = plt.subplots(1, 2, figsize=(12.2, 4.5), dpi=200)
-    labels = ["ZS Raw\n(Unordered)", "ZS Rank\nGrounded", "QLoRA\n(Unordered)"]
-    agrees = [e["policy_agreement_pct"] for e in evals]
-    jsons = [e["schema_ok_pct"] for e in evals]
-    x = np.arange(len(labels))
+def plot_qlora_comparison(evals: List[Dict[str, Any]], base_burn: float, oracle_burn: float, out_path: Path) -> None:
+    fig, axes = plt.subplots(1, 2, figsize=(13.2, 4.6), dpi=200)
+    short = ["Argmin\n(Burn)", "Argmin\n(WUI)", "ZS\nQwen2.5", "2-Shot\nQwen2.5", "QLoRA\nQwen2.5"]
+    comp = [e["directive_compliance_pct"] for e in evals]
+    agree = [e["policy_agreement_pct"] for e in evals]
+    x = np.arange(len(short))
     w = 0.34
-    axes[0].bar(x - w / 2, agrees, width=w, label="Optimal Policy Agreement (%)", color="#0D7377", edgecolor="#0F2942")
-    axes[0].bar(x + w / 2, jsons, width=w, label="Valid <2KB Schema (%)", color="#3B82F6", edgecolor="#0F2942")
+    axes[0].bar(x - w / 2, comp, width=w, label="Directive Compliance (%)", color="#3B82F6", edgecolor="#0F2942")
+    axes[0].bar(x + w / 2, agree, width=w, label="Optimal Policy Agreement (%)", color="#0D7377", edgecolor="#0F2942")
     axes[0].set_xticks(x)
-    axes[0].set_xticklabels(labels)
-    axes[0].set_ylim(0, 112)
+    axes[0].set_xticklabels(short, fontsize=8.5)
+    axes[0].set_ylim(0, 114)
     axes[0].set_ylabel("Percentage (%)")
-    axes[0].set_title("System-2 Tactical Decision Accuracy")
+    axes[0].set_title("Constrained Tactical Reasoning (No Argmin Shortcut)")
     axes[0].legend(frameon=False, fontsize=8)
     axes[0].grid(True, axis="y", ls=":", alpha=0.45)
 
-    b_labels = ["No Action", "ZS Raw", "ZS Grounded", "QLoRA", "Physics Oracle"]
+    b_labels = ["No Action"] + short + ["Oracle"]
     b_vals = [base_burn] + [e["mean_burned_area_km2"] for e in evals] + [oracle_burn]
-    b_colors = ["#94A3B8", "#F59E0B", "#3B82F6", "#10B981", "#0F766E"]
+    b_colors = ["#94A3B8", "#F59E0B", "#FB923C", "#60A5FA", "#3B82F6", "#10B981", "#0F766E"]
     axes[1].bar(b_labels, b_vals, color=b_colors, edgecolor="#1E293B")
-    axes[1].set_ylabel("Mean Physical Burned Area (km²)")
-    axes[1].set_title("Closed-Loop Physical Burned Area Impact (Lower = Better)")
+    axes[1].set_xticklabels(b_labels, rotation=18, ha="right", fontsize=8)
+    axes[1].set_ylabel("Effective Physical Burned Area (km²)")
+    axes[1].set_title("Physical Burned Area (Directive Violations Trigger Abort)")
     axes[1].grid(True, axis="y", ls=":", alpha=0.45)
     plt.tight_layout()
     plt.savefig(out_path, bbox_inches="tight")
@@ -630,63 +680,54 @@ def plot_qlora_comparison(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Upgrade #3: QLoRA Fine-Tuning of Qwen2.5 for System-2 Wildfire Control")
+    p = argparse.ArgumentParser(description="Constraint-Aware QLoRA Fine-Tuning of Qwen2.5")
     p.add_argument("--backend", choices=["hf", "mock"], default="hf")
     p.add_argument("--model", type=str, default="Qwen/Qwen2.5-1.5B-Instruct")
-    p.add_argument("--train-fires", type=int, default=48)
-    p.add_argument("--train-samples", type=int, default=288)
-    p.add_argument("--test-fires", type=int, default=16)
+    p.add_argument("--train-fires", type=int, default=54)
+    p.add_argument("--train-samples", type=int, default=324)
+    p.add_argument("--test-fires", type=int, default=18)
     p.add_argument("--epochs", type=int, default=3)
     p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--lora-r", type=int, default=16)
     p.add_argument("--lora-alpha", type=int, default=32)
-    p.add_argument("--max-new-tokens", type=int, default=140)
+    p.add_argument("--max-new-tokens", type=int, default=150)
     p.add_argument("--out-dir", type=str, default="./outputs_system2_qlora")
     args = p.parse_args()
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-
-    print(f"Generating physics-grounded counterfactual dataset ({args.train_fires} train fires -> {args.train_samples} samples, {args.test_fires} test fires)...")
+    print(f"Generating constraint-aware physics dataset ({args.train_fires} train fires -> {args.train_samples} samples, {args.test_fires} test fires)...")
     train_data, test_data = generate_physics_tactical_dataset(
         num_train_fires=args.train_fires,
         train_samples=args.train_samples,
         num_test_fires=args.test_fires,
         seed=42,
     )
+    few_shot_ex = [train_data[0], train_data[1]]
 
     base_burn = round(float(np.mean([sc["outcomes"]["No_Intervention"]["burned_area_km2"] for sc in test_data])), 2)
     oracle_burn = round(float(np.mean([sc["outcomes"][sc["oracle_best"]]["burned_area_km2"] for sc in test_data])), 2)
     base_wui = round(float(np.mean([sc["outcomes"]["No_Intervention"]["wui_protected_pct"] for sc in test_data])), 2)
     oracle_wui = round(float(np.mean([sc["outcomes"][sc["oracle_best"]]["wui_protected_pct"] for sc in test_data])), 2)
 
+    r_burn = evaluate_method(test_data, "Rule Argmin (Burned Only)", "rule_burned", args.backend)
+    r_wui = evaluate_method(test_data, "Rule Argmin (WUI Only)", "rule_wui", args.backend)
+
     vram_mb = 0.0
     if args.backend == "hf":
         tok, peft_model, vram_mb = train_qlora_system2(
-            args.model,
-            train_data,
-            out_dir,
-            epochs=args.epochs,
-            lr=args.lr,
-            lora_r=args.lora_r,
-            lora_alpha=args.lora_alpha,
+            args.model, train_data, out_dir, epochs=args.epochs, lr=args.lr, lora_r=args.lora_r, lora_alpha=args.lora_alpha
         )
-        # Evaluate Zero-Shot Base (adapter disabled) vs QLoRA Fine-Tuned (adapter enabled)
         with peft_model.disable_adapter():
-            zs_raw = evaluate_policy_and_physics(
-                test_data, "Zero-Shot Raw Unordered", "raw_unordered", "hf", args.max_new_tokens, (tok, peft_model)
-            )
-            zs_grounded = evaluate_policy_and_physics(
-                test_data, "Zero-Shot Rank-Grounded", "rank_grounded", "hf", args.max_new_tokens, (tok, peft_model)
-            )
-        qlora_raw = evaluate_policy_and_physics(
-            test_data, "QLoRA Fine-Tuned (Unordered)", "raw_unordered", "hf", args.max_new_tokens, (tok, peft_model)
-        )
+            zs = evaluate_method(test_data, "Zero-Shot Qwen2.5", "zero_shot", "hf", args.max_new_tokens, (tok, peft_model))
+            fs = evaluate_method(test_data, "Few-Shot Qwen2.5 (2-Shot)", "few_shot", "hf", args.max_new_tokens, (tok, peft_model), few_shot_ex)
+        ql = evaluate_method(test_data, "QLoRA Qwen2.5 (Ours)", "qlora", "hf", args.max_new_tokens, (tok, peft_model))
     else:
-        zs_raw = evaluate_policy_and_physics(test_data, "Zero-Shot Raw Unordered", "raw_unordered", "mock")
-        zs_grounded = evaluate_policy_and_physics(test_data, "Zero-Shot Rank-Grounded", "rank_grounded", "mock")
-        qlora_raw = evaluate_policy_and_physics(test_data, "QLoRA Fine-Tuned (Unordered)", "raw_unordered", "mock")
+        zs = evaluate_method(test_data, "Zero-Shot Qwen2.5", "zero_shot", "mock")
+        fs = evaluate_method(test_data, "Few-Shot Qwen2.5 (2-Shot)", "few_shot", "mock", few_shot_examples=few_shot_ex)
+        ql = evaluate_method(test_data, "QLoRA Qwen2.5 (Ours)", "qlora", "mock")
 
+    all_rows = [r_burn, r_wui, zs, fs, ql]
     report = {
         "backend": args.backend,
         "model": args.model,
@@ -699,29 +740,27 @@ def main() -> None:
             "oracle_burned_km2": oracle_burn,
             "oracle_wui_pct": oracle_wui,
         },
-        "zero_shot_raw": zs_raw,
-        "zero_shot_rank_grounded": zs_grounded,
-        "qlora_unordered": qlora_raw,
+        "results": all_rows,
     }
     (out_dir / "qlora_system2_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     md = (
-        "# System-2 Qwen2.5 QLoRA Fine-Tuning & Physical Burned-Area Impact\n\n"
+        "# System-2 Constraint-Aware Qwen2.5 QLoRA Benchmark (No Argmin Shortcut)\n\n"
         f"- Backend: `{args.backend}` | Model: `{args.model}` | Peak VRAM: `{vram_mb} MB` | "
         f"Train Samples: `{len(train_data)}` | Held-Out Test Fires: `{len(test_data)}`\n"
         f"- Physical Bounds: No Intervention = `{base_burn} km²` (WUI `{base_wui}%`) | "
-        f"Physics Oracle = `{oracle_burn} km²` (WUI `{oracle_wui}%`)\n\n"
-        "| Mode | Policy Agreement | Reject Acc | Schema OK | Burned Area (km²) | Burn Reduction | WUI Protected |\n"
+        f"Constrained Oracle = `{oracle_burn} km²` (WUI `{oracle_wui}%`)\n\n"
+        "| Method | Directive Compliance | Policy Agreement | Schema OK | Burned Area (km²) | Burn Cut | WUI Protected |\n"
         "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |\n"
     )
-    for row in (zs_raw, zs_grounded, qlora_raw):
+    for row in all_rows:
         md += (
-            f"| {row['mode']} | {row['policy_agreement_pct']}% | {row['reject_accuracy_pct']}% | "
+            f"| {row['mode']} | {row['directive_compliance_pct']}% | {row['policy_agreement_pct']}% | "
             f"{row['schema_ok_pct']}% | {row['mean_burned_area_km2']} km² | "
             f"{row['burned_area_reduction_pct']}% | {row['mean_wui_protected_pct']}% |\n"
         )
     (out_dir / "qlora_system2_summary.md").write_text(md, encoding="utf-8")
-    plot_qlora_comparison([zs_raw, zs_grounded, qlora_raw], base_burn, oracle_burn, out_dir / "qlora_system2_comparison.png")
+    plot_qlora_comparison(all_rows, base_burn, oracle_burn, out_dir / "qlora_system2_comparison.png")
     print(md)
 
 

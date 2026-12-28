@@ -14,6 +14,7 @@ from rothermel_solver import (
     BulldozerCrew,
     ContinuousWildfirePhysics,
     TerrainSpec,
+    USFS_FUEL_MODELS,
 )
 
 
@@ -87,6 +88,7 @@ def _run_sim_episode(
     seed: int,
     ignition_rc: tuple[int, int],
     crews: list[BulldozerCrew],
+    constant_wind: Optional[tuple[float, float, float]] = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     sim = ContinuousWildfirePhysics(
         terrain,
@@ -95,6 +97,7 @@ def _run_sim_episode(
         fuel_model=terrain.fuel_model,
         ignition_rc=ignition_rc,
         ignition_radius_m=320.0,
+        constant_wind=constant_wind,
         enable_spotting=True,
     )
     for crew in crews:
@@ -121,6 +124,76 @@ def _run_sim_episode(
     return goes_ep, smoke_ep, action_ep, wind_ep, active_ep, burned_ep
 
 
+def build_randomized_domain_terrain(
+    rng: np.random.Generator,
+    size: int = 64,
+) -> tuple[TerrainSpec, tuple[int, int], tuple[float, float, float]]:
+    """Build randomized multi-fuel, multi-wind-angle terrain for causal world-model generalization."""
+    fuel_code = str(rng.choice(["SH7", "TU5", "FM1"]))
+    fmodel = USFS_FUEL_MODELS[fuel_code]
+    cell_m = 16_000.0 / size
+    rr, cc = np.mgrid[0:size, 0:size]
+    rn, cn = rr / float(size), cc / float(size)
+
+    angle = float(rng.uniform(0.0, 2.0 * np.pi))
+    wr, wc = float(np.sin(angle)), float(np.cos(angle))
+    wind_mph = float(rng.uniform(42.0, 86.0))
+
+    # Randomized mountain ridge + slope
+    r_c, c_c = float(rng.uniform(0.3, 0.7)), float(rng.uniform(0.3, 0.7))
+    elev_m = np.clip(
+        220.0 + 360.0 * np.exp(-(((rn - r_c) ** 2 + (cn - c_c) ** 2) / 0.08)) + 160.0 * (1.0 - 0.5 * rn),
+        30.0,
+        900.0,
+    ).astype(np.float32)
+    gr, gc = np.gradient(elev_m, cell_m)
+    fuel_base = {"FM1": 0.65, "TU5": 2.25, "SH7": 2.22}[fuel_code]
+    fuel = np.full((size, size), fuel_base, dtype=np.float32)
+    moisture = np.full((size, size), float(rng.uniform(0.055, 0.085)), dtype=np.float32)
+
+    ign_r = int(np.clip(round((0.5 - 0.28 * wr) * size), 8, size - 9))
+    ign_c = int(np.clip(round((0.5 - 0.28 * wc) * size), 8, size - 9))
+    wui_r = float(np.clip(0.5 + 0.26 * wr, 0.15, 0.85))
+    wui_c = float(np.clip(0.5 + 0.26 * wc, 0.15, 0.85))
+    wui_raw = np.exp(-(((rn - wui_r) ** 2 + (cn - wui_c) ** 2) / 0.024))
+    wui_raw[wui_raw < 0.10] = 0.0
+    wui_val = (wui_raw / (wui_raw.sum() + 1e-8)).astype(np.float32)
+
+    terrain = TerrainSpec(
+        size=size,
+        cell_size_m=cell_m,
+        elevation_m=elev_m,
+        slope_r=gr.astype(np.float32),
+        slope_c=gc.astype(np.float32),
+        fuel_kg_m2=fuel,
+        moisture=moisture,
+        wui_value=wui_val,
+        wui_mask=wui_raw > 0.12,
+        fuel_model=fmodel,
+    )
+    return terrain, (ign_r, ign_c), (wind_mph, wr, wc)
+
+
+def _aligned_crews(
+    n: int,
+    ign: tuple[int, int],
+    wr: float,
+    wc: float,
+    rng: np.random.Generator,
+    idx: int,
+) -> list[BulldozerCrew]:
+    pr, pc = -wc, wr
+    crews: list[BulldozerCrew] = []
+    for k, (dist, span, st) in enumerate([(0.16 * n, 0.22 * n, 1), (0.26 * n, 0.30 * n, 2), (0.36 * n, 0.34 * n, int(rng.integers(3, 10)))]):
+        cr, cc = ign[0] + dist * wr, ign[1] + dist * wc
+        pts = [
+            (int(np.clip(round(cr + s * span * pr), 2, n - 3)), int(np.clip(round(cc + s * span * pc), 2, n - 3)))
+            for s in (-1.0, 0.0, 1.0)
+        ]
+        crews.append(BulldozerCrew(f"MD_{idx}_{k}", waypoints=pts, width_cells=int(rng.choice([1, 2])), speed_cells_per_step=2.6, start_step=st))
+    return crews
+
+
 def export_neural_wm_dataset(
     out_path: str,
     num_episodes: int = 8,
@@ -129,25 +202,21 @@ def export_neural_wm_dataset(
     seed: int = 42,
     real_terrain_path: Optional[str] = None,
     paired: bool = False,
+    multi_domain: bool = False,
 ) -> None:
-    """Export continuous Rothermel (SH7) + bulldozer episodes as neural_wm-compatible .npz tensors.
-
-    When paired=True, generates num_episodes counterfactual pairs (2 * num_episodes total):
-    even indices (2*i) are no-intervention controls and odd indices (2*i+1) apply randomized
-    1-2 crew downwind firebreak lines under identical ignition, wind, and seed.
-    """
+    """Export continuous Rothermel + bulldozer episodes as neural_wm-compatible .npz tensors."""
     rng = np.random.default_rng(seed)
-    terrain = (
+    base_terrain = (
         load_wildfirespreadts_terrain(real_terrain_path, target_size=64)
         if real_terrain_path
         else build_palisades_sh7_terrain(size=64)
     )
-    static_single = terrain_to_static_ctx(terrain)
-    wui_single = terrain.wui_value.astype(np.float32)
+    base_static = terrain_to_static_ctx(base_terrain)
+    base_wui = base_terrain.wui_value.astype(np.float32)
 
     total_eps = num_episodes * 2 if paired else num_episodes
-    static_all = np.repeat(static_single[None, ...], total_eps, axis=0)
-    wui_all = np.repeat(wui_single[None, ...], total_eps, axis=0)
+    static_all = np.repeat(base_static[None, ...], total_eps, axis=0)
+    wui_all = np.repeat(base_wui[None, ...], total_eps, axis=0)
     goes_all = np.zeros((total_eps, seq_len, 1, 8, 8), dtype=np.float32)
     smoke_all = np.zeros((total_eps, seq_len, 1, 8, 8), dtype=np.float32)
     action_all = np.zeros((total_eps, seq_len, 2, 64, 64), dtype=np.float32)
@@ -156,37 +225,52 @@ def export_neural_wm_dataset(
     burned_all = np.zeros((total_eps, seq_len, 1, 64, 64), dtype=np.float32)
 
     for i in range(num_episodes):
-        ign = (int(rng.integers(9, 17)), int(rng.integers(42, 52)))
-        crew_main = BulldozerCrew(
-            f"CrewA_{i}",
-            waypoints=[(int(rng.integers(11, 16)), int(rng.integers(25, 31))), (int(rng.integers(22, 27)), int(rng.integers(37, 43))), (int(rng.integers(32, 37)), int(rng.integers(46, 51)))],
-            width_cells=int(rng.choice([1, 2])),
-            speed_cells_per_step=2.5,
-            start_step=1,
-        )
-        crew_mid = BulldozerCrew(
-            f"CrewB_{i}",
-            waypoints=[(int(rng.integers(19, 24)), int(rng.integers(15, 21))), (int(rng.integers(27, 32)), int(rng.integers(25, 31))), (int(rng.integers(36, 41)), int(rng.integers(35, 41)))],
-            width_cells=int(rng.choice([1, 2])),
-            speed_cells_per_step=2.5,
-            start_step=2,
-        )
-        crew_reserve = BulldozerCrew(
-            f"CrewC_{i}",
-            waypoints=[(int(rng.integers(24, 30)), int(rng.integers(10, 16))), (int(rng.integers(33, 38)), int(rng.integers(22, 28))), (int(rng.integers(42, 47)), int(rng.integers(32, 38)))],
-            width_cells=2,
-            speed_cells_per_step=2.6,
-            start_step=int(rng.integers(4, 14)),
-        )
-        if paired:
+        use_md = multi_domain and (i % 2 == 1)
+        if use_md:
+            terrain_i, ign, c_wind = build_randomized_domain_terrain(rng, size=64)
+            st_i = terrain_to_static_ctx(terrain_i)
+            wu_i = terrain_i.wui_value.astype(np.float32)
+            md_crews = _aligned_crews(64, ign, c_wind[1], c_wind[2], rng, i)
+            crews_trt = md_crews[:2] if rng.random() < 0.45 else md_crews
+        else:
+            terrain_i = base_terrain
+            c_wind = None
+            st_i, wu_i = base_static, base_wui
+            ign = (int(rng.integers(9, 17)), int(rng.integers(42, 52)))
+            crew_main = BulldozerCrew(
+                f"CrewA_{i}",
+                waypoints=[(int(rng.integers(11, 16)), int(rng.integers(25, 31))), (int(rng.integers(22, 27)), int(rng.integers(37, 43))), (int(rng.integers(32, 37)), int(rng.integers(46, 51)))],
+                width_cells=int(rng.choice([1, 2])),
+                speed_cells_per_step=2.5,
+                start_step=1,
+            )
+            crew_mid = BulldozerCrew(
+                f"CrewB_{i}",
+                waypoints=[(int(rng.integers(19, 24)), int(rng.integers(15, 21))), (int(rng.integers(27, 32)), int(rng.integers(25, 31))), (int(rng.integers(36, 41)), int(rng.integers(35, 41)))],
+                width_cells=int(rng.choice([1, 2])),
+                speed_cells_per_step=2.5,
+                start_step=2,
+            )
+            crew_reserve = BulldozerCrew(
+                f"CrewC_{i}",
+                waypoints=[(int(rng.integers(24, 30)), int(rng.integers(10, 16))), (int(rng.integers(33, 38)), int(rng.integers(22, 28))), (int(rng.integers(42, 47)), int(rng.integers(32, 38)))],
+                width_cells=2,
+                speed_cells_per_step=2.6,
+                start_step=int(rng.integers(4, 14)),
+            )
             crews_trt = [crew_main, crew_mid] if rng.random() < 0.45 else [crew_main, crew_mid, crew_reserve]
-            g0, s0, a0, w0, act0, b0 = _run_sim_episode(terrain, seq_len, steps_per_frame, seed + i, ign, [])
-            g1, s1, a1, w1, act1, b1 = _run_sim_episode(terrain, seq_len, steps_per_frame, seed + i, ign, crews_trt)
+
+        if paired:
+            static_all[2 * i], static_all[2 * i + 1] = st_i, st_i
+            wui_all[2 * i], wui_all[2 * i + 1] = wu_i, wu_i
+            g0, s0, a0, w0, act0, b0 = _run_sim_episode(terrain_i, seq_len, steps_per_frame, seed + i, ign, [], constant_wind=c_wind)
+            g1, s1, a1, w1, act1, b1 = _run_sim_episode(terrain_i, seq_len, steps_per_frame, seed + i, ign, crews_trt, constant_wind=c_wind)
             goes_all[2 * i], smoke_all[2 * i], action_all[2 * i], wind_all[2 * i], active_all[2 * i], burned_all[2 * i] = g0, s0, a0, w0, act0, b0
             goes_all[2 * i + 1], smoke_all[2 * i + 1], action_all[2 * i + 1], wind_all[2 * i + 1], active_all[2 * i + 1], burned_all[2 * i + 1] = g1, s1, a1, w1, act1, b1
         else:
-            crews = [crew_main, crew_mid] if rng.random() > 0.25 else []
-            g, s, a, w, act, b = _run_sim_episode(terrain, seq_len, steps_per_frame, seed + i, ign, crews)
+            static_all[i], wui_all[i] = st_i, wu_i
+            crews = crews_trt if rng.random() > 0.25 else []
+            g, s, a, w, act, b = _run_sim_episode(terrain_i, seq_len, steps_per_frame, seed + i, ign, crews, constant_wind=c_wind)
             goes_all[i], smoke_all[i], action_all[i], wind_all[i], active_all[i], burned_all[i] = g, s, a, w, act, b
 
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)

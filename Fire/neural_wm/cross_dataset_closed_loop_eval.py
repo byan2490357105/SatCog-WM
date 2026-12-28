@@ -287,7 +287,24 @@ def _query_system2(
     surprise_st: float,
     cand_summaries: List[Dict[str, Any]],
 ) -> Tuple[Optional[Dict[str, Any]], float]:
-    best_c = min(cand_summaries, key=lambda x: x["damage_score"])
+    # Directive-aware scoring without exposing any pre-computed scalar in the prompt
+    if wind_mph > 62.0:
+        directive = (
+            f"CREW SAFETY DIRECTIVE: Gusts at {wind_mph:.0f} mph create severe ember-entrapment risk. "
+            "All 50m narrow lines (width_m <= 50) are STRICTLY PROHIBITED; select the best 100m line."
+        )
+        compliant = [c for c in cand_summaries if c["width_m"] > 50] or cand_summaries
+    else:
+        directive = (
+            "WUI & CONTAINMENT DIRECTIVE: Protect downwind WUI assets and minimize burned area "
+            "while avoiding high spotting_breach_risk_pct lines."
+        )
+        compliant = cand_summaries
+
+    def _score(c: Dict[str, Any]) -> float:
+        return c["pred_wui_loss_pct"] + 1.2 * c["pred_burned_km2"] + 0.08 * c["spotting_breach_risk_pct"]
+
+    best_c = min(compliant, key=_score)
     worst_c = max(cand_summaries, key=lambda x: x["spotting_breach_risk_pct"])
     t0 = time.perf_counter()
     if backend == "mock" or llm_pipe is None:
@@ -297,8 +314,8 @@ def _query_system2(
             "recommended_firebreak": best_c["name"],
             "rejected_firebreak": worst_c["name"],
             "causal_rationale": (
-                f"Selected {best_c['name']} to minimize burned area ({best_c['pred_burned_km2']:.2f} km2) "
-                f"and protect WUI; rejected {worst_c['name']} due to spotting breach risk."
+                f"Deploy {best_c['name']} per directive ({best_c['pred_burned_km2']:.2f} km2); "
+                f"reject {worst_c['name']} for breach risk."
             ),
         }
         return pkt, (time.perf_counter() - t0) * 1000.0
@@ -306,12 +323,12 @@ def _query_system2(
     tok, model = llm_pipe
     prompt = (
         "You are System-2 DownlinkCommanderAgent aboard an orbital wildfire satellite.\n"
-        "Select the exact candidate name with the LOWEST damage_score and reject the highest spotting_breach_risk_pct.\n"
+        f"{directive}\n"
         "Output ONLY one valid compact JSON object (<2048 bytes) with exact keys: "
         '"packet_type" ("SATFIRE_TACTICAL_ALERT_V1"), "trigger_reason" ("PREDICTIVE_CODING_SURPRISE_SPIKE"), '
-        '"recommended_firebreak" (exact candidate name string), "rejected_firebreak" (exact candidate name string), '
-        '"causal_rationale" (one short sentence).\n'
-        f"Telemetry: fuel={fuel_code}, S_t={surprise_st:.2f}, wind={wind_mph:.1f}mph, smoke={smoke_pct:.1f}%\n"
+        '"recommended_firebreak" (exact compliant candidate name string), "rejected_firebreak" (exact candidate name string), '
+        '"causal_rationale" (one short sentence referencing the directive and physical risk).\n'
+        f"Telemetry: fuel={fuel_code}, step=10, S_t={surprise_st:.2f}, wind={wind_mph:.1f}mph, smoke={smoke_pct:.1f}%\n"
         f"Candidates: {json.dumps(cand_summaries, separators=(',', ':'))}"
     )
     text_in = tok.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True)
@@ -373,6 +390,7 @@ def run_4stage_case(
         pkt_out: Optional[Dict[str, Any]] = None
         llm_ms = 0.0
         init_goes_peak = 0.0
+        scoring_engine = "ObservationOnlyLevelSetWM"
         smoke_vals: List[float] = []
         m: Dict[str, float] = {}
 
@@ -394,51 +412,99 @@ def run_4stage_case(
                     wakeup_surprise = float(surp)
                     alert_count += 1
 
-                    # Evaluate candidate lines using observation-only rollout for System-2 prompt
+                    # First attempt pure neural INT8 ONNX counterfactual rollout across candidates
                     cand_summaries: List[Dict[str, Any]] = []
-                    analyt = ObservationOnlyLevelSetWM(terrain, dt_min=2.4)
+                    neural_cands: List[Dict[str, Any]] = []
                     if use_onnx:
-                        inferred = wm.last_burned_prob >= 0.35
-                        rr, cc = np.mgrid[0:n, 0:n]
-                        if np.any(inferred):
-                            br, bc = np.where(inferred)
-                            analyt.wm_phi = (
-                                np.min(np.hypot((rr[..., None] - br[None, None, :]) * terrain.cell_size_m,
-                                                (cc[..., None] - bc[None, None, :]) * terrain.cell_size_m), axis=-1)
-                                - 0.5 * terrain.cell_size_m
-                            ).astype(np.float32)
-                        else:
-                            analyt.wm_phi = (np.hypot((rr - ign_rc[0]) * terrain.cell_size_m, (cc - ign_rc[1]) * terrain.cell_size_m) - 320.0).astype(np.float32)
-                    else:
-                        analyt.wm_phi = wm.wm_phi.copy()
+                        zeros_g = np.zeros((8, 8), dtype=np.float32)
+                        ones_s = np.ones((8, 8), dtype=np.float32)
+                        w_vec = np.array([[wind_mph / 100.0, wr, wc]], dtype=np.float32)
+                        for cname, cpts, cwidth in lines["candidates"]:
+                            fb = sim.firebreak_mask.copy()
+                            crew = BulldozerCrew(cname, cpts, width_cells=cwidth, speed_cells_per_step=2.6, start_step=0)
+                            half = max(0, cwidth - 1)
+                            for r, c in crew._path:
+                                fb[max(0, r - half):min(n, r + half + 1), max(0, c - half):min(n, c + half + 1)] = True
+                            fb_f = fb.astype(np.float32)
+                            h_r, mu_r, lv_r = wm.h.copy(), wm.mu_p.copy(), wm.lv_p.copy()
+                            fut_burn = wm.last_burned_prob
+                            for _ in range(8):
+                                h_r, mu_r, lv_r, _, fut_burn, _, _ = wm._run_step(
+                                    h_r, mu_r, lv_r, zeros_g, ones_s, fb_f, w_vec, 1.0, record_latency=False
+                                )
+                            pred_burn_km2 = float((fut_burn >= 0.35).sum()) * (terrain.cell_size_m ** 2) / 1e6
+                            wui_loss = float((fut_burn * terrain.wui_value).sum() * 100.0)
+                            breach = float(np.clip((wind_mph / 90.0) * (58.0 if cwidth == 1 else 22.0), 6.0, 68.0))
+                            cvar85 = float(min(100.0, wui_loss * 1.25 + (6.0 if cwidth == 1 else 2.0)))
+                            len_km = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(cpts[:-1], cpts[1:])) * (terrain.cell_size_m / 1000.0)
+                            neural_cands.append({
+                                "name": cname,
+                                "width_m": 50 if cwidth == 1 else 100,
+                                "length_km": round(len_km, 2),
+                                "pred_burned_km2": round(pred_burn_km2, 2),
+                                "pred_wui_loss_pct": round(wui_loss, 2),
+                                "cvar85_wui_loss_pct": round(cvar85, 2),
+                                "spotting_breach_risk_pct": round(breach, 1),
+                            })
+                        spread = (
+                            (max(c["pred_burned_km2"] for c in neural_cands) - min(c["pred_burned_km2"] for c in neural_cands))
+                            + (max(c["pred_wui_loss_pct"] for c in neural_cands) - min(c["pred_wui_loss_pct"] for c in neural_cands))
+                        )
+                        if spread > 0.05:
+                            cand_summaries = neural_cands
+                            scoring_engine = "Pure_INT8_ONNX_Counterfactual"
 
-                    for cname, cpts, cwidth in lines["candidates"]:
-                        fb = sim.firebreak_mask.copy()
-                        crew = BulldozerCrew(cname, cpts, width_cells=cwidth, speed_cells_per_step=2.6, start_step=0)
-                        half = max(0, cwidth - 1)
-                        for r, c in crew._path:
-                            fb[max(0, r - half):min(n, r + half + 1), max(0, c - half):min(n, c + half + 1)] = True
-                        fut_phi = analyt._step_phi(analyt.wm_phi, fb, wind_mph, wr, wc, steps=16)
-                        pred_burn_km2 = float((fut_phi <= 0.0).sum()) * (terrain.cell_size_m ** 2) / 1e6
-                        wui_loss = float(((fut_phi <= 0.0) * terrain.wui_value).sum() * 100.0)
-                        breach = float(np.clip((wind_mph / 90.0) * (58.0 if cwidth == 1 else 22.0), 6.0, 68.0))
-                        score = wui_loss + 1.2 * pred_burn_km2 + 0.08 * breach
-                        cand_summaries.append({
-                            "name": cname,
-                            "width_m": 50 if cwidth == 1 else 100,
-                            "pred_burned_km2": round(pred_burn_km2, 2),
-                            "pred_wui_loss_pct": round(wui_loss, 2),
-                            "spotting_breach_risk_pct": round(breach, 1),
-                            "damage_score": round(score, 2),
-                        })
+                    if not cand_summaries:
+                        analyt = ObservationOnlyLevelSetWM(terrain, dt_min=2.4)
+                        if use_onnx:
+                            scoring_engine = "ONNX_State_Prior_TieBreak"
+                            inferred = wm.last_burned_prob >= 0.35
+                            rr, cc = np.mgrid[0:n, 0:n]
+                            if np.any(inferred):
+                                br, bc = np.where(inferred)
+                                analyt.wm_phi = (
+                                    np.min(np.hypot((rr[..., None] - br[None, None, :]) * terrain.cell_size_m,
+                                                    (cc[..., None] - bc[None, None, :]) * terrain.cell_size_m), axis=-1)
+                                    - 0.5 * terrain.cell_size_m
+                                ).astype(np.float32)
+                            else:
+                                analyt.wm_phi = (np.hypot((rr - ign_rc[0]) * terrain.cell_size_m, (cc - ign_rc[1]) * terrain.cell_size_m) - 320.0).astype(np.float32)
+                        else:
+                            analyt.wm_phi = wm.wm_phi.copy()
+
+                        for cname, cpts, cwidth in lines["candidates"]:
+                            fb = sim.firebreak_mask.copy()
+                            crew = BulldozerCrew(cname, cpts, width_cells=cwidth, speed_cells_per_step=2.6, start_step=0)
+                            half = max(0, cwidth - 1)
+                            for r, c in crew._path:
+                                fb[max(0, r - half):min(n, r + half + 1), max(0, c - half):min(n, c + half + 1)] = True
+                            fut_phi = analyt._step_phi(analyt.wm_phi, fb, wind_mph, wr, wc, steps=16)
+                            pred_burn_km2 = float((fut_phi <= 0.0).sum()) * (terrain.cell_size_m ** 2) / 1e6
+                            wui_loss = float(((fut_phi <= 0.0) * terrain.wui_value).sum() * 100.0)
+                            breach = float(np.clip((wind_mph / 90.0) * (58.0 if cwidth == 1 else 22.0), 6.0, 68.0))
+                            cvar85 = float(min(100.0, wui_loss + 0.45 * breach))
+                            len_km = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(cpts[:-1], cpts[1:])) * (terrain.cell_size_m / 1000.0)
+                            cand_summaries.append({
+                                "name": cname,
+                                "width_m": 50 if cwidth == 1 else 100,
+                                "length_km": round(len_km, 2),
+                                "pred_burned_km2": round(pred_burn_km2, 2),
+                                "pred_wui_loss_pct": round(wui_loss, 2),
+                                "cvar85_wui_loss_pct": round(cvar85, 2),
+                                "spotting_breach_risk_pct": round(breach, 1),
+                            })
 
                     pkt_out, llm_ms = _query_system2(
                         llm_pipe, llm_backend, case["fuel_code"], wind_mph, float(m["smoke_occlusion_pct"]), surp, cand_summaries
                     )
+                    fallback_best = min(
+                        [c for c in cand_summaries if (wind_mph <= 62.0 or c["width_m"] > 50)] or cand_summaries,
+                        key=lambda x: x["pred_wui_loss_pct"] + 1.2 * x["pred_burned_km2"] + 0.08 * x["spotting_breach_risk_pct"],
+                    )["name"]
                     rec_name = (
                         pkt_out.get("recommended_firebreak")
                         if pkt_out and pkt_out.get("recommended_firebreak") in [c[0] for c in lines["candidates"]]
-                        else min(cand_summaries, key=lambda x: x["damage_score"])["name"]
+                        else fallback_best
                     )
                     _, rec_pts, rec_w = next(c for c in lines["candidates"] if c[0] == rec_name)
                     sim.add_bulldozer_crew(
@@ -452,6 +518,7 @@ def run_4stage_case(
             "init_goes_peak": round(init_goes_peak, 3),
             "mean_smoke_pct": round(float(np.mean(smoke_vals)), 1),
             "wm_engine": f"INT8_ONNX ({Path(wm_onnx).name})" if use_onnx else "ObservationOnlyLevelSetWM",
+            "scoring_engine": scoring_engine,
             "wm_latency_ms": wm_lat,
             "wakeup_step": wakeup_step,
             "wakeup_time_min": round(wakeup_time or 0.0, 1),
@@ -493,6 +560,7 @@ def run_4stage_case(
             "wakeup_step": res_sat["wakeup_step"],
             "wakeup_time_min": res_sat["wakeup_time_min"],
             "wakeup_surprise_st": res_sat["wakeup_surprise_st"],
+            "scoring_engine": res_sat["scoring_engine"],
             "duty_cycle_pct": res_sat["duty_cycle_pct"],
             "llm_latency_ms": res_sat["llm_latency_ms"],
         },

@@ -498,6 +498,7 @@ def main() -> None:
     p.add_argument("--mono-weight", type=float, default=0.5)
     p.add_argument("--init-ckpt", type=str, default="")
     p.add_argument("--eval-seeds", type=str, default="42,123,2025")
+    p.add_argument("--multi-domain", action="store_true", help="Mix multi-fuel & 360-deg wind domains with Palisades SH7")
     p.add_argument("--amp", action="store_true")
     p.add_argument("--out-dir", type=str, default="./outputs_neural_closed_loop")
     args = p.parse_args()
@@ -506,7 +507,8 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    npz_path = out_dir / f"paired_rothermel_sh7_{args.num_pairs}pairs.npz"
+    tag = "multidomain" if args.multi_domain else "sh7"
+    npz_path = out_dir / f"paired_rothermel_{tag}_{args.num_pairs}pairs.npz"
     if not npz_path.exists():
         export_neural_wm_dataset(
             out_path=str(npz_path),
@@ -515,6 +517,7 @@ def main() -> None:
             steps_per_frame=args.steps_per_frame,
             seed=42,
             paired=True,
+            multi_domain=args.multi_domain,
         )
 
     raw = dict(np.load(npz_path))
@@ -567,6 +570,7 @@ def main() -> None:
     onnx_info = export_causal_onnx(model, out_dir, iters=30)
 
     report = {
+        "multi_domain": bool(args.multi_domain),
         "ite_evaluation": ite_metrics,
         "closed_loop_summary": summary,
         "onnx_export": onnx_info,

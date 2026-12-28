@@ -319,6 +319,37 @@ def apply_blind_gap_aug(
     return goes_aug, smoke_aug
 
 
+def compute_brier_and_ece(y_true: np.ndarray, y_prob: np.ndarray, n_bins: int = 10) -> Tuple[float, float]:
+    """Compute Brier Score and Expected Calibration Error (ECE) for probabilistic world-model outputs."""
+    yt = y_true.astype(np.float64).ravel()
+    yp = np.clip(y_prob.astype(np.float64).ravel(), 0.0, 1.0)
+    brier = float(np.mean((yp - yt) ** 2))
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    n_tot = max(1, len(yt))
+    for i in range(n_bins):
+        lo, hi = edges[i], edges[i + 1]
+        mask = (yp >= lo) & (yp <= hi if i == n_bins - 1 else yp < hi)
+        if np.any(mask):
+            ece += (float(mask.sum()) / n_tot) * abs(float(yt[mask].mean()) - float(yp[mask].mean()))
+    return round(brier, 5), round(float(ece), 5)
+
+
+def compute_wilcoxon_p(scores_a: List[float], scores_b: List[float]) -> float:
+    """Paired two-sided Wilcoxon signed-rank p-value."""
+    try:
+        from scipy.stats import wilcoxon
+
+        a = np.asarray(scores_a, dtype=np.float64)
+        b = np.asarray(scores_b, dtype=np.float64)
+        if len(a) < 5 or np.allclose(a, b):
+            return 1.0
+        _, p_val = wilcoxon(a, b, zero_method="wilcox")
+        return float(p_val)
+    except Exception:
+        return 1.0
+
+
 def apply_smoke_mask_eval(
     goes_seq: torch.Tensor,
     smoke_seq: torch.Tensor,
@@ -424,6 +455,10 @@ def evaluate_model(
     act_tp = act_fp = act_fn = 0.0
     burn_tp = burn_fp = burn_fn = 0.0
     prob_list, gt_list = [], []
+    seq_ious: List[float] = []
+    horizon_tp: List[float] = [0.0] * max(0, blind_last_k)
+    horizon_fp: List[float] = [0.0] * max(0, blind_last_k)
+    horizon_fn: List[float] = [0.0] * max(0, blind_last_k)
     calm_surprises: List[float] = []
     growth_surprises: List[float] = []
     t_start = time.perf_counter()
@@ -494,6 +529,22 @@ def evaluate_model(
         prob_list.append(burn_p_eval[:, -1].cpu().numpy().ravel())
         gt_list.append(burn_g_eval[:, -1].cpu().numpy().ravel())
 
+        # Per-sequence IoU for paired Wilcoxon significance testing
+        bp_seq = burn_pred[:, -1]
+        bg_seq = burn_g_eval[:, -1]
+        tp_s = (bp_seq * bg_seq).sum(dim=(1, 2, 3))
+        fp_s = (bp_seq * (1.0 - bg_seq)).sum(dim=(1, 2, 3))
+        fn_s = ((1.0 - bp_seq) * bg_seq).sum(dim=(1, 2, 3))
+        seq_ious.extend((tp_s / torch.clamp(tp_s + fp_s + fn_s, min=1e-6)).cpu().tolist())
+
+        if blind_last_k > 0:
+            for hk in range(min(blind_last_k, burn_pred.shape[1])):
+                hp = burn_pred[:, hk]
+                hg = burn_g_eval[:, hk]
+                horizon_tp[hk] += float((hp * hg).sum().item())
+                horizon_fp[hk] += float((hp * (1.0 - hg)).sum().item())
+                horizon_fn[hk] += float(((1.0 - hp) * hg).sum().item())
+
     elapsed_ms = (time.perf_counter() - t_start) * 1000.0 / max(1, n_frames)
     act_f1 = (2.0 * act_tp) / max(1e-6, 2.0 * act_tp + act_fp + act_fn)
     act_iou = act_tp / max(1e-6, act_tp + act_fp + act_fn)
@@ -503,6 +554,7 @@ def evaluate_model(
     y_true = np.concatenate(gt_list)
     y_score = np.concatenate(prob_list)
     auprc = float(average_precision_score(y_true > 0.5, y_score)) if (y_true > 0.5).any() else 0.0
+    brier, ece = compute_brier_and_ece(y_true > 0.5, y_score)
     params = model.count_parameters() if model is not None else 0
 
     res_dict: Dict[str, Any] = {
@@ -513,8 +565,16 @@ def evaluate_model(
         "burned_iou": round(burn_iou, 4),
         "burned_dice": round(burn_dice, 4),
         "auprc": round(auprc, 4),
+        "brier_score": brier,
+        "ece": ece,
         "latency_ms_per_frame": round(elapsed_ms, 3),
+        "per_seq_iou": seq_ious,
     }
+    if blind_last_k > 0:
+        res_dict["horizon_ious"] = {
+            f"day{hk + 1}_iou": round(horizon_tp[hk] / max(1e-6, horizon_tp[hk] + horizon_fp[hk] + horizon_fn[hk]), 4)
+            for hk in range(len(horizon_tp))
+        }
     if calm_surprises or growth_surprises:
         res_dict["surprise_calm_mean"] = round(float(np.mean(calm_surprises)), 4) if calm_surprises else 0.0
         res_dict["surprise_growth_mean"] = round(float(np.mean(growth_surprises)), 4) if growth_surprises else 0.0
@@ -629,7 +689,7 @@ def benchmark_onnx_retention(
 def aggregate_seed_runs(runs: List[List[Dict[str, float]]]) -> List[Dict[str, Any]]:
     """Aggregate list-of-seed model metric dicts into mean & std per model."""
     n_models = len(runs[0])
-    keys = ["active_f1", "active_iou", "burned_iou", "burned_dice", "auprc", "latency_ms_per_frame"]
+    keys = ["active_f1", "active_iou", "burned_iou", "burned_dice", "auprc", "brier_score", "ece", "latency_ms_per_frame"]
     agg: List[Dict[str, Any]] = []
     for m_idx in range(n_models):
         base = {"model": runs[0][m_idx]["model"], "params": runs[0][m_idx]["params"]}
@@ -647,6 +707,8 @@ def save_outputs(
     clear_runs: List[List[Dict]],
     smoke_runs: List[List[Dict]],
     blind_runs: List[List[Dict]],
+    blind3_runs: List[List[Dict]],
+    wilcoxon_report: Dict[str, Dict[str, float]],
     qual_batch: Dict[str, torch.Tensor],
     qual_preds: Dict[str, List[np.ndarray]],
     onnx_report: Optional[Dict[str, Any]],
@@ -655,6 +717,11 @@ def save_outputs(
     clear_agg = aggregate_seed_runs(clear_runs)
     smoke_agg = aggregate_seed_runs(smoke_runs)
     blind_agg = aggregate_seed_runs(blind_runs)
+    blind3_agg = aggregate_seed_runs(blind3_runs)
+
+    # Strip per_seq_iou before JSON serialization to keep files compact
+    def _strip(runs_list: List[List[Dict]]) -> List[List[Dict]]:
+        return [[{k: v for k, v in row.items() if k != "per_seq_iou"} for row in seed_rows] for seed_rows in runs_list]
 
     with open(out_dir / "benchmark_results.json", "w", encoding="utf-8") as f:
         json.dump(
@@ -663,13 +730,21 @@ def save_outputs(
                 "clear_sky_2021": clear_agg,
                 "heavy_smoke_35pct_2021": smoke_agg,
                 "blind_orbital_gap_2day_2021": blind_agg,
+                "blind_orbital_gap_3day_2021": blind3_agg,
+                "wilcoxon_vs_satfire_full": wilcoxon_report,
             },
             f,
             indent=2,
         )
     with open(out_dir / "benchmark_results_multiseed.json", "w", encoding="utf-8") as f:
         json.dump(
-            {"seeds": seeds, "clear_runs": clear_runs, "smoke_runs": smoke_runs, "blind_runs": blind_runs},
+            {
+                "seeds": seeds,
+                "clear_runs": _strip(clear_runs),
+                "smoke_runs": _strip(smoke_runs),
+                "blind_runs": _strip(blind_runs),
+                "blind3_runs": _strip(blind3_runs),
+            },
             f,
             indent=2,
         )
@@ -688,6 +763,21 @@ def save_outputs(
             f"| {rc['model']} | {rc['params']:,} | {_fmt(rc, 'burned_iou')} | "
             f"**{_fmt(rs, 'burned_iou')}** | {_fmt(rs, 'active_f1')} | **{_fmt(rb, 'burned_iou')}** | "
             f"{_fmt(rb, 'auprc')} | {rs['latency_ms_per_frame']:.2f} |"
+        )
+
+    lines.extend([
+        "",
+        "## Probabilistic Calibration & 3-Day Blind Rollout + Wilcoxon Significance (Seed 0)",
+        "",
+        "| Model | Smoke Brier ↓ | Smoke ECE ↓ | 3-Day Blind IoU | Wilcoxon p (Smoke vs Full) | Wilcoxon p (Blind vs Full) |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: |",
+    ])
+    for rs, rb3 in zip(smoke_agg, blind3_agg):
+        mname = rs["model"]
+        wp = wilcoxon_report.get(mname, {})
+        lines.append(
+            f"| {mname} | {rs['brier_score']:.4f} | {rs['ece']:.4f} | {_fmt(rb3, 'burned_iou')} | "
+            f"{wp.get('smoke_p', 1.0):.2e} | {wp.get('blind_p', 1.0):.2e} |"
         )
 
     if onnx_report is not None:
@@ -811,9 +901,10 @@ def main() -> None:
     clear_loader = DataLoader(test_clear_ds, batch_size=args.batch_size, shuffle=False, num_workers=0)
     print(f"Train windows: {len(train_ds)} | Test windows (2021): {len(test_clear_ds)}")
 
-    clear_runs, smoke_runs, blind_runs = [], [], []
+    clear_runs, smoke_runs, blind_runs, blind3_runs = [], [], [], []
     qual_preds: Dict[str, List[np.ndarray]] = {}
     onnx_report: Optional[Dict[str, Any]] = None
+    wilcoxon_report: Dict[str, Dict[str, float]] = {}
     out_dir = Path(args.out_dir)
 
     for s_idx, seed in enumerate(seeds):
@@ -850,22 +941,32 @@ def main() -> None:
             ("SatFire-WM (Full)", satfire_full, True, False),
         ]
 
-        c_rows, s_rows, b_rows = [], [], []
+        c_rows, s_rows, b_rows, b3_rows = [], [], [], []
         for name, mdl, is_sf, z_sm in models_spec:
             rc, _ = evaluate_model(name, mdl, clear_loader, device, is_satfire=is_sf, zero_smoke=z_sm, eval_smoke_rate=0.0)
             rs, preds = evaluate_model(name, mdl, clear_loader, device, is_satfire=is_sf, zero_smoke=z_sm, eval_smoke_rate=args.smoke_rate)
             rb, _ = evaluate_model(name, mdl, clear_loader, device, is_satfire=is_sf, zero_smoke=z_sm, eval_smoke_rate=0.0, blind_last_k=2)
+            rb3, _ = evaluate_model(name, mdl, clear_loader, device, is_satfire=is_sf, zero_smoke=z_sm, eval_smoke_rate=0.0, blind_last_k=3)
             c_rows.append(rc)
             s_rows.append(rs)
             b_rows.append(rb)
+            b3_rows.append(rb3)
             if s_idx == 0:
                 qual_preds[name] = preds
 
         clear_runs.append(c_rows)
         smoke_runs.append(s_rows)
         blind_runs.append(b_rows)
+        blind3_runs.append(b3_rows)
 
         if s_idx == 0:
+            sf_smoke_seq = s_rows[-1]["per_seq_iou"]
+            sf_blind_seq = b_rows[-1]["per_seq_iou"]
+            for s_row, b_row in zip(s_rows, b_rows):
+                wilcoxon_report[s_row["model"]] = {
+                    "smoke_p": compute_wilcoxon_p(sf_smoke_seq, s_row["per_seq_iou"]),
+                    "blind_p": compute_wilcoxon_p(sf_blind_seq, b_row["per_seq_iou"]),
+                }
             out_dir.mkdir(parents=True, exist_ok=True)
             torch.save({"model": satfire_full.state_dict(), "args": vars(args)}, out_dir / "best_satfire_wm_2021.pt")
             onnx_report = benchmark_onnx_retention(satfire_full, test_clear_ds, args.smoke_rate, out_dir)
@@ -875,7 +976,7 @@ def main() -> None:
     qual_batch["goes_seq"] = qual_goes
     qual_batch["smoke_seq"] = qual_smoke
 
-    save_outputs(out_dir, seeds, clear_runs, smoke_runs, blind_runs, qual_batch, qual_preds, onnx_report)
+    save_outputs(out_dir, seeds, clear_runs, smoke_runs, blind_runs, blind3_runs, wilcoxon_report, qual_batch, qual_preds, onnx_report)
     print("\n" + (out_dir / "benchmark_table.md").read_text(encoding="utf-8"))
     print(f"\nSaved all Stage 2 results to: {out_dir.resolve()}")
 
