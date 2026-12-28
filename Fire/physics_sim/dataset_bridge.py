@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import os
 from pathlib import Path
 from typing import Optional
@@ -194,6 +195,54 @@ def _aligned_crews(
     return crews
 
 
+def _generate_episode_worker(task_args: tuple) -> tuple:
+    """Top-level picklable worker for parallel continuous-physics episode generation."""
+    i, base_terrain, base_static, base_wui, seq_len, steps_per_frame, seed, paired, multi_domain = task_args
+    rng = np.random.default_rng(seed + i * 997)
+    use_md = multi_domain and (i % 2 == 1)
+    if use_md:
+        terrain_i, ign, c_wind = build_randomized_domain_terrain(rng, size=64)
+        st_i = terrain_to_static_ctx(terrain_i)
+        wu_i = terrain_i.wui_value.astype(np.float32)
+        md_crews = _aligned_crews(64, ign, c_wind[1], c_wind[2], rng, i)
+        crews_trt = md_crews[:2] if rng.random() < 0.45 else md_crews
+    else:
+        terrain_i = base_terrain
+        c_wind = None
+        st_i, wu_i = base_static, base_wui
+        ign = (int(rng.integers(9, 17)), int(rng.integers(42, 52)))
+        crew_main = BulldozerCrew(
+            f"CrewA_{i}",
+            waypoints=[(int(rng.integers(11, 16)), int(rng.integers(25, 31))), (int(rng.integers(22, 27)), int(rng.integers(37, 43))), (int(rng.integers(32, 37)), int(rng.integers(46, 51)))],
+            width_cells=int(rng.choice([1, 2])),
+            speed_cells_per_step=2.5,
+            start_step=1,
+        )
+        crew_mid = BulldozerCrew(
+            f"CrewB_{i}",
+            waypoints=[(int(rng.integers(19, 24)), int(rng.integers(15, 21))), (int(rng.integers(27, 32)), int(rng.integers(25, 31))), (int(rng.integers(36, 41)), int(rng.integers(35, 41)))],
+            width_cells=int(rng.choice([1, 2])),
+            speed_cells_per_step=2.5,
+            start_step=2,
+        )
+        crew_reserve = BulldozerCrew(
+            f"CrewC_{i}",
+            waypoints=[(int(rng.integers(24, 30)), int(rng.integers(10, 16))), (int(rng.integers(33, 38)), int(rng.integers(22, 28))), (int(rng.integers(42, 47)), int(rng.integers(32, 38)))],
+            width_cells=2,
+            speed_cells_per_step=2.6,
+            start_step=int(rng.integers(4, 14)),
+        )
+        crews_trt = [crew_main, crew_mid] if rng.random() < 0.45 else [crew_main, crew_mid, crew_reserve]
+
+    if paired:
+        ep0 = _run_sim_episode(terrain_i, seq_len, steps_per_frame, seed + i, ign, [], constant_wind=c_wind)
+        ep1 = _run_sim_episode(terrain_i, seq_len, steps_per_frame, seed + i, ign, crews_trt, constant_wind=c_wind)
+        return i, st_i, wu_i, ep0, ep1
+    crews = crews_trt if rng.random() > 0.25 else []
+    ep = _run_sim_episode(terrain_i, seq_len, steps_per_frame, seed + i, ign, crews, constant_wind=c_wind)
+    return i, st_i, wu_i, ep, None
+
+
 def export_neural_wm_dataset(
     out_path: str,
     num_episodes: int = 8,
@@ -203,9 +252,9 @@ def export_neural_wm_dataset(
     real_terrain_path: Optional[str] = None,
     paired: bool = False,
     multi_domain: bool = False,
+    workers: int = 0,
 ) -> None:
     """Export continuous Rothermel + bulldozer episodes as neural_wm-compatible .npz tensors."""
-    rng = np.random.default_rng(seed)
     base_terrain = (
         load_wildfirespreadts_terrain(real_terrain_path, target_size=64)
         if real_terrain_path
@@ -224,54 +273,28 @@ def export_neural_wm_dataset(
     active_all = np.zeros((total_eps, seq_len, 1, 64, 64), dtype=np.float32)
     burned_all = np.zeros((total_eps, seq_len, 1, 64, 64), dtype=np.float32)
 
-    for i in range(num_episodes):
-        use_md = multi_domain and (i % 2 == 1)
-        if use_md:
-            terrain_i, ign, c_wind = build_randomized_domain_terrain(rng, size=64)
-            st_i = terrain_to_static_ctx(terrain_i)
-            wu_i = terrain_i.wui_value.astype(np.float32)
-            md_crews = _aligned_crews(64, ign, c_wind[1], c_wind[2], rng, i)
-            crews_trt = md_crews[:2] if rng.random() < 0.45 else md_crews
-        else:
-            terrain_i = base_terrain
-            c_wind = None
-            st_i, wu_i = base_static, base_wui
-            ign = (int(rng.integers(9, 17)), int(rng.integers(42, 52)))
-            crew_main = BulldozerCrew(
-                f"CrewA_{i}",
-                waypoints=[(int(rng.integers(11, 16)), int(rng.integers(25, 31))), (int(rng.integers(22, 27)), int(rng.integers(37, 43))), (int(rng.integers(32, 37)), int(rng.integers(46, 51)))],
-                width_cells=int(rng.choice([1, 2])),
-                speed_cells_per_step=2.5,
-                start_step=1,
-            )
-            crew_mid = BulldozerCrew(
-                f"CrewB_{i}",
-                waypoints=[(int(rng.integers(19, 24)), int(rng.integers(15, 21))), (int(rng.integers(27, 32)), int(rng.integers(25, 31))), (int(rng.integers(36, 41)), int(rng.integers(35, 41)))],
-                width_cells=int(rng.choice([1, 2])),
-                speed_cells_per_step=2.5,
-                start_step=2,
-            )
-            crew_reserve = BulldozerCrew(
-                f"CrewC_{i}",
-                waypoints=[(int(rng.integers(24, 30)), int(rng.integers(10, 16))), (int(rng.integers(33, 38)), int(rng.integers(22, 28))), (int(rng.integers(42, 47)), int(rng.integers(32, 38)))],
-                width_cells=2,
-                speed_cells_per_step=2.6,
-                start_step=int(rng.integers(4, 14)),
-            )
-            crews_trt = [crew_main, crew_mid] if rng.random() < 0.45 else [crew_main, crew_mid, crew_reserve]
+    n_workers = min(4, os.cpu_count() or 1) if workers <= 0 else workers
+    tasks = [
+        (i, base_terrain, base_static, base_wui, seq_len, steps_per_frame, seed, paired, multi_domain)
+        for i in range(num_episodes)
+    ]
+    if n_workers > 1 and num_episodes >= 4:
+        with ProcessPoolExecutor(max_workers=n_workers) as ex:
+            results = list(ex.map(_generate_episode_worker, tasks))
+    else:
+        results = [_generate_episode_worker(t) for t in tasks]
 
-        if paired:
+    for i, st_i, wu_i, ep0, ep1 in results:
+        g0, s0, a0, w0, act0, b0 = ep0
+        if paired and ep1 is not None:
+            g1, s1, a1, w1, act1, b1 = ep1
             static_all[2 * i], static_all[2 * i + 1] = st_i, st_i
             wui_all[2 * i], wui_all[2 * i + 1] = wu_i, wu_i
-            g0, s0, a0, w0, act0, b0 = _run_sim_episode(terrain_i, seq_len, steps_per_frame, seed + i, ign, [], constant_wind=c_wind)
-            g1, s1, a1, w1, act1, b1 = _run_sim_episode(terrain_i, seq_len, steps_per_frame, seed + i, ign, crews_trt, constant_wind=c_wind)
             goes_all[2 * i], smoke_all[2 * i], action_all[2 * i], wind_all[2 * i], active_all[2 * i], burned_all[2 * i] = g0, s0, a0, w0, act0, b0
             goes_all[2 * i + 1], smoke_all[2 * i + 1], action_all[2 * i + 1], wind_all[2 * i + 1], active_all[2 * i + 1], burned_all[2 * i + 1] = g1, s1, a1, w1, act1, b1
         else:
             static_all[i], wui_all[i] = st_i, wu_i
-            crews = crews_trt if rng.random() > 0.25 else []
-            g, s, a, w, act, b = _run_sim_episode(terrain_i, seq_len, steps_per_frame, seed + i, ign, crews, constant_wind=c_wind)
-            goes_all[i], smoke_all[i], action_all[i], wind_all[i], active_all[i], burned_all[i] = g, s, a, w, act, b
+            goes_all[i], smoke_all[i], action_all[i], wind_all[i], active_all[i], burned_all[i] = g0, s0, a0, w0, act0, b0
 
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     np.savez_compressed(
@@ -296,6 +319,8 @@ def main() -> None:
     p.add_argument("--episodes", type=int, default=4)
     p.add_argument("--wildfirespreadts-file", type=str, default="")
     p.add_argument("--paired", action="store_true", help="Export paired control/intervention episodes")
+    p.add_argument("--multi-domain", action="store_true", help="Mix randomized multi-fuel/wind domains")
+    p.add_argument("--workers", type=int, default=0)
     args = p.parse_args()
 
     export_neural_wm_dataset(
@@ -303,6 +328,8 @@ def main() -> None:
         num_episodes=args.episodes,
         real_terrain_path=args.wildfirespreadts_file or None,
         paired=args.paired,
+        multi_domain=args.multi_domain,
+        workers=args.workers,
     )
 
 

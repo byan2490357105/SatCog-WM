@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -39,6 +41,7 @@ def _run_episode(
     crew_delay_steps: int = 0,
     steps: int = 72,
     dt_min: float = 2.4,
+    intra_op_threads: int = 0,
 ) -> Dict[str, Any]:
     n = terrain.size
     sim = ContinuousWildfirePhysics(
@@ -57,7 +60,11 @@ def _run_episode(
             sim.add_bulldozer_crew(BulldozerCrew("Bulldozer_Charlie_Static", [(18, 34), (30, 44), (40, 52)], width_cells=2, speed_cells_per_step=2.6, start_step=3))
 
     use_onnx = bool(strategy == "closed_loop" and onnx_model and Path(onnx_model).exists())
-    wm: Any = OnnxDeployedWorldModel(terrain, onnx_model, dt_min=dt_min) if use_onnx else ObservationOnlyLevelSetWM(terrain, dt_min=dt_min)
+    wm: Any = (
+        OnnxDeployedWorldModel(terrain, onnx_model, dt_min=dt_min, intra_op_threads=intra_op_threads)
+        if use_onnx
+        else ObservationOnlyLevelSetWM(terrain, dt_min=dt_min)
+    )
 
     # Apply initial wind-forecast prior bias for adversarial stress test
     base_rad = np.arctan2(0.64, -0.77) + np.deg2rad(wind_bias_deg)
@@ -138,14 +145,49 @@ def _run_episode(
     }
 
 
-def run_delta_pareto_sweep(terrain: TerrainSpec, onnx_model: str, seeds: List[int]) -> List[Dict[str, Any]]:
+def _episode_worker(cfg: Dict[str, Any]) -> Tuple[Any, Dict[str, Any]]:
+    res = _run_episode(
+        terrain=cfg["terrain"],
+        strategy=cfg["strategy"],
+        seed=cfg["seed"],
+        onnx_model=cfg.get("onnx_model", ""),
+        delta=cfg.get("delta", 1.35),
+        smoke_blackout_prob=cfg.get("smoke_blackout_prob", 0.0),
+        wind_bias_mph=cfg.get("wind_bias_mph", 0.0),
+        wind_bias_deg=cfg.get("wind_bias_deg", 0.0),
+        crew_delay_steps=cfg.get("crew_delay_steps", 0),
+        intra_op_threads=cfg.get("intra_op_threads", 1),
+    )
+    return cfg["key"], res
+
+
+def _run_parallel_configs(configs: List[Dict[str, Any]], workers: int) -> Dict[Any, List[Dict[str, Any]]]:
+    n_workers = min(4, os.cpu_count() or 1) if workers <= 0 else workers
+    if n_workers > 1 and len(configs) >= 4:
+        with ProcessPoolExecutor(max_workers=n_workers) as ex:
+            items = list(ex.map(_episode_worker, configs))
+    else:
+        items = [_episode_worker(c) for c in configs]
+    grouped: Dict[Any, List[Dict[str, Any]]] = {}
+    for k, res in items:
+        grouped.setdefault(k, []).append(res)
+    return grouped
+
+
+def run_delta_pareto_sweep(terrain: TerrainSpec, onnx_model: str, seeds: List[int], workers: int = 0) -> List[Dict[str, Any]]:
     deltas = [0.0, 0.90, 1.15, 1.35, 1.65, 2.20, 99.0]
+    threads = 1 if (min(4, os.cpu_count() or 1) if workers <= 0 else workers) > 1 else 0
+    configs = [
+        {"key": d, "terrain": terrain, "strategy": "closed_loop", "seed": s, "onnx_model": onnx_model, "delta": d, "intra_op_threads": threads}
+        for d in deltas
+        for s in seeds
+    ]
+    grouped = _run_parallel_configs(configs, workers)
     rows: List[Dict[str, Any]] = []
     for d in deltas:
-        runs = [_run_episode(terrain, "closed_loop", s, onnx_model=onnx_model, delta=d) for s in seeds]
+        runs = grouped[d]
         alerts = float(np.mean([r["alert_count"] for r in runs]))
         duty = float(np.mean([r["duty_cycle_pct"] for r in runs]))
-        # Measured 0.34 KB/alert vs 1180 KB raw 72-step orbital stream; 105 J/call (15W x 7.0s Qwen2.5-1.5B)
         rows.append({
             "delta": d,
             "label": "Always-On (δ=0)" if d == 0.0 else ("Never-Wake (δ=∞)" if d >= 50.0 else f"δ={d:.2f}"),
@@ -160,13 +202,35 @@ def run_delta_pareto_sweep(terrain: TerrainSpec, onnx_model: str, seeds: List[in
     return rows
 
 
-def run_stress_tests(terrain: TerrainSpec, onnx_model: str, seeds: List[int]) -> Dict[str, List[Dict[str, Any]]]:
-    # Axis A: Extreme Smoke Blackout
+def run_stress_tests(terrain: TerrainSpec, onnx_model: str, seeds: List[int], workers: int = 0) -> Dict[str, List[Dict[str, Any]]]:
+    threads = 1 if (min(4, os.cpu_count() or 1) if workers <= 0 else workers) > 1 else 0
+    configs: List[Dict[str, Any]] = []
+
+    blackouts = [0.0, 0.35, 0.60, 0.80]
+    for p_blk in blackouts:
+        for strat in ("closed_loop", "static_plan", "baseline"):
+            for s in seeds:
+                configs.append({"key": ("smoke", p_blk, strat), "terrain": terrain, "strategy": strat, "seed": s, "onnx_model": onnx_model if strat == "closed_loop" else "", "smoke_blackout_prob": p_blk, "intra_op_threads": threads})
+
+    wind_errs = [(0.0, 0.0), (20.0, -15.0), (35.0, -25.0)]
+    for deg_err, mph_err in wind_errs:
+        for s in seeds:
+            configs.append({"key": ("wind", deg_err, mph_err, "closed_loop"), "terrain": terrain, "strategy": "closed_loop", "seed": s, "onnx_model": onnx_model, "wind_bias_mph": mph_err, "wind_bias_deg": deg_err, "intra_op_threads": threads})
+
+    delays = [0, 6, 12]
+    for d_steps in delays:
+        for s in seeds:
+            configs.append({"key": ("delay", d_steps, "closed_loop"), "terrain": terrain, "strategy": "closed_loop", "seed": s, "onnx_model": onnx_model, "crew_delay_steps": d_steps, "intra_op_threads": threads})
+
+    grouped = _run_parallel_configs(configs, workers)
+    # Reuse static_plan at p_blk=0.0 for wind/delay comparison
+    stat_clean = grouped[("smoke", 0.0, "static_plan")]
+
     smoke_rows: List[Dict[str, Any]] = []
-    for p_blk in [0.0, 0.35, 0.60, 0.80]:
-        sat = [_run_episode(terrain, "closed_loop", s, onnx_model=onnx_model, smoke_blackout_prob=p_blk) for s in seeds]
-        stat = [_run_episode(terrain, "static_plan", s, smoke_blackout_prob=p_blk) for s in seeds]
-        base = [_run_episode(terrain, "baseline", s, smoke_blackout_prob=p_blk) for s in seeds]
+    for p_blk in blackouts:
+        sat = grouped[("smoke", p_blk, "closed_loop")]
+        stat = grouped[("smoke", p_blk, "static_plan")]
+        base = grouped[("smoke", p_blk, "baseline")]
         smoke_rows.append({
             "blackout_pct": int(round(p_blk * 100)),
             "satfire_wui_pct": round(float(np.mean([r["wui_protected_pct"] for r in sat])), 2),
@@ -176,28 +240,24 @@ def run_stress_tests(terrain: TerrainSpec, onnx_model: str, seeds: List[int]) ->
             "static_burned_km2": round(float(np.mean([r["burned_area_km2"] for r in stat])), 2),
         })
 
-    # Axis B: Prior Wind Forecast Bias
     wind_rows: List[Dict[str, Any]] = []
-    for deg_err, mph_err in [(0.0, 0.0), (20.0, -15.0), (35.0, -25.0)]:
-        sat = [_run_episode(terrain, "closed_loop", s, onnx_model=onnx_model, wind_bias_mph=mph_err, wind_bias_deg=deg_err) for s in seeds]
-        stat = [_run_episode(terrain, "static_plan", s) for s in seeds]
+    for deg_err, mph_err in wind_errs:
+        sat = grouped[("wind", deg_err, mph_err, "closed_loop")]
         wind_rows.append({
             "wind_error": f"{int(deg_err)}° / {int(mph_err)} mph",
             "satfire_wui_pct": round(float(np.mean([r["wui_protected_pct"] for r in sat])), 2),
-            "static_wui_pct": round(float(np.mean([r["wui_protected_pct"] for r in stat])), 2),
+            "static_wui_pct": round(float(np.mean([r["wui_protected_pct"] for r in stat_clean])), 2),
             "satfire_burned_km2": round(float(np.mean([r["burned_area_km2"] for r in sat])), 2),
-            "static_burned_km2": round(float(np.mean([r["burned_area_km2"] for r in stat])), 2),
+            "static_burned_km2": round(float(np.mean([r["burned_area_km2"] for r in stat_clean])), 2),
         })
 
-    # Axis C: Ground Crew Mobilization Delay
     delay_rows: List[Dict[str, Any]] = []
-    for d_steps in [0, 6, 12]:
-        sat = [_run_episode(terrain, "closed_loop", s, onnx_model=onnx_model, crew_delay_steps=d_steps) for s in seeds]
-        stat = [_run_episode(terrain, "static_plan", s) for s in seeds]
+    for d_steps in delays:
+        sat = grouped[("delay", d_steps, "closed_loop")]
         delay_rows.append({
             "delay_min": round(d_steps * 2.4, 1),
             "satfire_wui_pct": round(float(np.mean([r["wui_protected_pct"] for r in sat])), 2),
-            "static_wui_pct": round(float(np.mean([r["wui_protected_pct"] for r in stat])), 2),
+            "static_wui_pct": round(float(np.mean([r["wui_protected_pct"] for r in stat_clean])), 2),
             "satfire_burned_km2": round(float(np.mean([r["burned_area_km2"] for r in sat])), 2),
         })
 
@@ -246,6 +306,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Surprise Threshold Pareto & Adversarial Stress Tests")
     p.add_argument("--onnx-model", type=str, default="")
     p.add_argument("--seeds", type=str, default="42,123,2025")
+    p.add_argument("--workers", type=int, default=0)
     p.add_argument("--out-dir", type=str, default="./outputs_pareto_stress")
     args = p.parse_args()
 
@@ -254,8 +315,8 @@ def main() -> None:
     terrain = build_palisades_sh7_terrain(size=64)
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
 
-    pareto = run_delta_pareto_sweep(terrain, args.onnx_model, seeds)
-    stress = run_stress_tests(terrain, args.onnx_model, seeds)
+    pareto = run_delta_pareto_sweep(terrain, args.onnx_model, seeds, workers=args.workers)
+    stress = run_stress_tests(terrain, args.onnx_model, seeds, workers=args.workers)
 
     report = {"seeds": seeds, "onnx_model": args.onnx_model, "pareto_sweep": pareto, "stress_tests": stress}
     (out_dir / "pareto_and_stress_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")

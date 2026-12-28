@@ -128,7 +128,13 @@ def _terrain_to_static_ctx(terrain: TerrainSpec) -> np.ndarray:
 class OnnxDeployedWorldModel:
     """Deployed INT8/FP32 ONNX SatFireJEPAWorldModel running via onnxruntime on CPU."""
 
-    def __init__(self, terrain: TerrainSpec, onnx_path: str, dt_min: float = 2.4) -> None:
+    def __init__(
+        self,
+        terrain: TerrainSpec,
+        onnx_path: str,
+        dt_min: float = 2.4,
+        intra_op_threads: int = 0,
+    ) -> None:
         import onnxruntime as ort
 
         self.terrain = terrain
@@ -137,7 +143,13 @@ class OnnxDeployedWorldModel:
         self.dt_min = dt_min
         self.onnx_path = Path(onnx_path)
         self.onnx_size_mb = round(self.onnx_path.stat().st_size / (1024.0 * 1024.0), 2)
-        self.sess = ort.InferenceSession(str(self.onnx_path), providers=["CPUExecutionProvider"])
+        if intra_op_threads > 0:
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = intra_op_threads
+            so.inter_op_num_threads = 1
+            self.sess = ort.InferenceSession(str(self.onnx_path), sess_options=so, providers=["CPUExecutionProvider"])
+        else:
+            self.sess = ort.InferenceSession(str(self.onnx_path), providers=["CPUExecutionProvider"])
 
         self.static_ctx = _terrain_to_static_ctx(terrain)
         self.h = np.zeros((1, 96, self.n // 4, self.n // 4), dtype=np.float32)

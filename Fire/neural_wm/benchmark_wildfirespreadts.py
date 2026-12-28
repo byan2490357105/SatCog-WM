@@ -859,10 +859,10 @@ def load_or_build_datasets(args: argparse.Namespace) -> Tuple[Dataset, Dataset]:
     test_years = [y.strip() for y in args.test_years.split(",") if y.strip()]
     preload = not args.no_preload_ram
     train_ds = WildfireSpreadTSDataset(
-        args.data_dir, years=train_years, seq_len=args.seq_len, smoke_occlusion_rate=0.25, max_samples=args.max_train, preload_ram=preload
+        args.data_dir, years=train_years, seq_len=args.seq_len, smoke_occlusion_rate=0.25, max_samples=args.max_train, preload_ram=preload, preload_workers=args.preload_workers
     )
     test_ds = WildfireSpreadTSDataset(
-        args.data_dir, years=test_years, seq_len=args.seq_len, smoke_occlusion_rate=0.0, max_samples=args.max_test, preload_ram=preload
+        args.data_dir, years=test_years, seq_len=args.seq_len, smoke_occlusion_rate=0.0, max_samples=args.max_test, preload_ram=preload, preload_workers=args.preload_workers
     )
     if cache_path and preload:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -885,6 +885,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seeds", type=str, default="42,123,2025")
     p.add_argument("--cache-file", type=str, default="")
     p.add_argument("--no-preload-ram", action="store_true")
+    p.add_argument("--preload-workers", type=int, default=8)
+    p.add_argument("--num-workers", type=int, default=2)
     p.add_argument("--amp", action="store_true")
     p.add_argument("--matched-params", action="store_true", help="Widen ConvLSTM/UTAE/SimVP baselines to ~1.1M params")
     p.add_argument("--out-dir", type=str, default="./outputs_wildfirespreadts")
@@ -894,11 +896,16 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+    dl_workers = args.num_workers if (device.type == "cuda" and os.name != "nt") else 0
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
-    print(f"Running 7-Model WildfireSpreadTS Benchmark on {device} | seeds={seeds}")
+    print(f"Running 7-Model WildfireSpreadTS Benchmark on {device} | seeds={seeds} | bs={args.batch_size}")
 
     train_ds, test_clear_ds = load_or_build_datasets(args)
-    clear_loader = DataLoader(test_clear_ds, batch_size=args.batch_size, shuffle=False, num_workers=0)
+    clear_loader = DataLoader(
+        test_clear_ds, batch_size=args.batch_size, shuffle=False, num_workers=dl_workers, pin_memory=(device.type == "cuda"), persistent_workers=(dl_workers > 0)
+    )
     print(f"Train windows: {len(train_ds)} | Test windows (2021): {len(test_clear_ds)}")
 
     clear_runs, smoke_runs, blind_runs, blind3_runs = [], [], [], []
@@ -910,7 +917,9 @@ def main() -> None:
     for s_idx, seed in enumerate(seeds):
         print(f"\n=== Seed {seed} ({s_idx + 1}/{len(seeds)}) ===")
         set_all_seeds(seed)
-        train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=0, pin_memory=True)
+        train_loader = DataLoader(
+            train_ds, batch_size=args.batch_size, shuffle=True, num_workers=dl_workers, pin_memory=(device.type == "cuda"), persistent_workers=(dl_workers > 0)
+        )
 
         unet = UNet2DBaseline()
         if args.matched_params:

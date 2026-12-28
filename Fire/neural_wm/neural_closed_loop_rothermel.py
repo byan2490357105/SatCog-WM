@@ -499,6 +499,7 @@ def main() -> None:
     p.add_argument("--init-ckpt", type=str, default="")
     p.add_argument("--eval-seeds", type=str, default="42,123,2025")
     p.add_argument("--multi-domain", action="store_true", help="Mix multi-fuel & 360-deg wind domains with Palisades SH7")
+    p.add_argument("--workers", type=int, default=0)
     p.add_argument("--amp", action="store_true")
     p.add_argument("--out-dir", type=str, default="./outputs_neural_closed_loop")
     args = p.parse_args()
@@ -506,6 +507,8 @@ def main() -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
 
     tag = "multidomain" if args.multi_domain else "sh7"
     npz_path = out_dir / f"paired_rothermel_{tag}_{args.num_pairs}pairs.npz"
@@ -518,6 +521,7 @@ def main() -> None:
             seed=42,
             paired=True,
             multi_domain=args.multi_domain,
+            workers=args.workers,
         )
 
     raw = dict(np.load(npz_path))

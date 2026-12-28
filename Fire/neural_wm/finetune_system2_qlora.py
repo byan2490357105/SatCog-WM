@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import json
 import math
+import os
 import re
 import sys
 import time
@@ -307,26 +309,48 @@ def _build_single_physics_scenario(
     }
 
 
+def _physics_scenario_worker(task_args: Tuple[int, str, str, int, int, int, int]) -> Dict[str, Any]:
+    """Top-level picklable worker for parallel ContinuousWildfirePhysics scenario generation."""
+    scenario_id, regime, directive_type, seed_base, grid_size, sim_steps, rng_seed = task_args
+    rng = np.random.default_rng(rng_seed)
+    return _build_single_physics_scenario(
+        scenario_id=scenario_id,
+        regime=regime,
+        directive_type=directive_type,
+        seed=seed_base,
+        grid_size=grid_size,
+        sim_steps=sim_steps,
+        rng=rng,
+    )
+
+
 def generate_physics_tactical_dataset(
     num_train_fires: int,
     train_samples: int,
     num_test_fires: int,
     seed: int = 42,
+    workers: int = 0,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     rng = np.random.default_rng(seed)
     regimes = ["SH7", "TU5", "FM1"]
-    base_train: List[Dict[str, Any]] = []
-    for i in range(num_train_fires):
-        sc = _build_single_physics_scenario(
-            scenario_id=i,
-            regime=regimes[i % len(regimes)],
-            directive_type=DIRECTIVE_TYPES[i % len(DIRECTIVE_TYPES)],
-            seed=1000 + i,
-            grid_size=48,
-            sim_steps=30,
-            rng=rng,
-        )
-        base_train.append(sc)
+    n_workers = min(4, os.cpu_count() or 1) if workers <= 0 else workers
+
+    train_tasks = [
+        (i, regimes[i % len(regimes)], DIRECTIVE_TYPES[i % len(DIRECTIVE_TYPES)], 1000 + i, 48, 30, seed + 100 + i * 997)
+        for i in range(num_train_fires)
+    ]
+    test_tasks = [
+        (j, regimes[j % len(regimes)], DIRECTIVE_TYPES[j % len(DIRECTIVE_TYPES)], 5000 + j, 64, 36, seed + 9000 + j * 997)
+        for j in range(num_test_fires)
+    ]
+
+    if n_workers > 1 and (num_train_fires + num_test_fires) >= 4:
+        with ProcessPoolExecutor(max_workers=n_workers) as ex:
+            base_train = list(ex.map(_physics_scenario_worker, train_tasks))
+            test_scenarios = list(ex.map(_physics_scenario_worker, test_tasks))
+    else:
+        base_train = [_physics_scenario_worker(t) for t in train_tasks]
+        test_scenarios = [_physics_scenario_worker(t) for t in test_tasks]
 
     train_expanded: List[Dict[str, Any]] = []
     for idx in range(train_samples):
@@ -348,19 +372,6 @@ def generate_physics_tactical_dataset(
             "oracle_worst_breach": src["oracle_worst_breach"],
             "oracle_burned_saved_km2": src["oracle_burned_saved_km2"],
         })
-
-    test_scenarios: List[Dict[str, Any]] = []
-    for j in range(num_test_fires):
-        sc = _build_single_physics_scenario(
-            scenario_id=j,
-            regime=regimes[j % len(regimes)],
-            directive_type=DIRECTIVE_TYPES[j % len(DIRECTIVE_TYPES)],
-            seed=5000 + j,
-            grid_size=64,
-            sim_steps=36,
-            rng=rng,
-        )
-        test_scenarios.append(sc)
 
     return train_expanded, test_scenarios
 
@@ -430,6 +441,7 @@ def evaluate_method(
     max_new_tokens: int = 150,
     hf_pipe: Any = None,
     few_shot_examples: Optional[List[Dict[str, Any]]] = None,
+    eval_batch_size: int = 6,
 ) -> Dict[str, Any]:
     """Evaluate rule-based argmin or LLM (Zero-Shot / Few-Shot / QLoRA) on constraint compliance & burned area."""
     latencies_ms: List[float] = []
@@ -445,6 +457,41 @@ def evaluate_method(
     base_burned_list: List[float] = []
     oracle_burned_list: List[float] = []
 
+    hf_outputs: Optional[List[Tuple[str, float]]] = None
+    if backend == "hf" and method_kind not in ("rule_burned", "rule_wui") and hf_pipe is not None:
+        tok, model = hf_pipe
+        hf_outputs = []
+        prompts = [
+            tok.apply_chat_template(
+                [{"role": "user", "content": build_prompt(sc, few_shot_examples=few_shot_examples if method_kind == "few_shot" else None)}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            for sc in scenarios
+        ]
+        orig_side = tok.padding_side
+        tok.padding_side = "left"
+        try:
+            bs = max(1, eval_batch_size)
+            for start in range(0, len(prompts), bs):
+                chunk = prompts[start : start + bs]
+                t_b = time.perf_counter()
+                inputs = tok(chunk, return_tensors="pt", padding=True).to(model.device)
+                prompt_len = int(inputs["input_ids"].shape[1])
+                gen_ids = model.generate(
+                    **inputs,
+                    max_new_tokens=max_new_tokens,
+                    do_sample=False,
+                    pad_token_id=tok.pad_token_id,
+                )
+                dt_batch = (time.perf_counter() - t_b) * 1000.0
+                per_item_ms = dt_batch / max(1, len(chunk))
+                for bi in range(len(chunk)):
+                    raw = tok.decode(gen_ids[bi, prompt_len:], skip_special_tokens=True)
+                    hf_outputs.append((raw, per_item_ms))
+        finally:
+            tok.padding_side = orig_side
+
     for idx, sc in enumerate(scenarios):
         t0 = time.perf_counter()
         raw_out = ""
@@ -459,6 +506,7 @@ def evaluate_method(
                 "rejected_firebreak": sc["candidates"][-1]["name"],
                 "causal_rationale": "Greedy minimum pred_burned_km2.",
             }
+            dt_ms = (time.perf_counter() - t0) * 1000.0
         elif method_kind == "rule_wui":
             chosen = min(sc["candidates"], key=lambda c: c["pred_wui_loss_pct"])["name"]
             pkt = {
@@ -468,11 +516,11 @@ def evaluate_method(
                 "rejected_firebreak": sc["candidates"][-1]["name"],
                 "causal_rationale": "Greedy minimum pred_wui_loss_pct.",
             }
+            dt_ms = (time.perf_counter() - t0) * 1000.0
         elif backend == "mock":
             if method_kind == "qlora":
                 raw_out = build_target_json(sc)
             elif method_kind == "few_shot":
-                # Simulate ~62% agreement in mock mode
                 rec = sc["oracle_best"] if (idx % 3 != 1) else sc["candidates"][0]["name"]
                 raw_out = json.dumps({
                     "packet_type": "SATFIRE_TACTICAL_ALERT_V1",
@@ -491,17 +539,12 @@ def evaluate_method(
                     "causal_rationale": f"Zero-shot choice {rec}.",
                 }, separators=(",", ":"))
             pkt = extract_json_packet(raw_out)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
         else:
-            tok, model = hf_pipe
-            prompt = build_prompt(sc, few_shot_examples=few_shot_examples if method_kind == "few_shot" else None)
-            text_in = tok.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True)
-            inputs = tok([text_in], return_tensors="pt").to(model.device)
-            gen_ids = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
-            out_ids = gen_ids[0][inputs["input_ids"].shape[1]:]
-            raw_out = tok.decode(out_ids, skip_special_tokens=True)
+            assert hf_outputs is not None
+            raw_out, dt_ms = hf_outputs[idx]
             pkt = extract_json_packet(raw_out)
 
-        dt_ms = (time.perf_counter() - t0) * 1000.0
         latencies_ms.append(dt_ms)
 
         chosen_name: Optional[str] = None
@@ -564,7 +607,8 @@ def train_qlora_system2(
     lr: float = 2e-4,
     lora_r: int = 16,
     lora_alpha: int = 32,
-    grad_accum: int = 4,
+    batch_size: int = 4,
+    grad_accum: int = 2,
 ) -> Tuple[Any, Any, float]:
     import torch
     from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
@@ -582,6 +626,8 @@ def train_qlora_system2(
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.padding_side = "right"
+    pad_id = int(tokenizer.pad_token_id)
 
     base_model = AutoModelForCausalLM.from_pretrained(model_name, quantization_config=bnb_cfg, device_map="auto")
     base_model = prepare_model_for_kbit_training(base_model)
@@ -596,7 +642,7 @@ def train_qlora_system2(
     model = get_peft_model(base_model, lora_cfg)
     model.print_trainable_parameters()
 
-    encoded_examples: List[Tuple[torch.Tensor, torch.Tensor]] = []
+    encoded_examples: List[Tuple[List[int], List[int]]] = []
     for sc in train_scenarios:
         prompt = build_prompt(sc)
         target = build_target_json(sc)
@@ -611,10 +657,12 @@ def train_qlora_system2(
         labels = [-100] * len(p_ids) + f_ids[len(p_ids):]
         if len(labels) != len(f_ids):
             labels = f_ids[:]
-        encoded_examples.append((torch.tensor(f_ids, dtype=torch.long), torch.tensor(labels, dtype=torch.long)))
+        encoded_examples.append((f_ids, labels))
 
+    bs = max(1, batch_size)
+    steps_per_ep = max(1, math.ceil(len(encoded_examples) / bs))
+    total_opt_steps = max(1, math.ceil((steps_per_ep * epochs) / max(1, grad_accum)))
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=0.01)
-    total_opt_steps = max(1, (len(encoded_examples) * epochs) // max(1, grad_accum))
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_opt_steps)
 
     model.config.use_cache = False
@@ -624,19 +672,33 @@ def train_qlora_system2(
     for ep in range(1, epochs + 1):
         order = rng.permutation(len(encoded_examples))
         ep_loss = 0.0
+        n_batches = 0
         optimizer.zero_grad(set_to_none=True)
-        for step_i, ex_idx in enumerate(order, start=1):
-            in_ids, lbls = encoded_examples[int(ex_idx)]
-            out = model(input_ids=in_ids.unsqueeze(0).to(model.device), labels=lbls.unsqueeze(0).to(model.device))
+        for b_idx, start in enumerate(range(0, len(order), bs), start=1):
+            batch_indices = order[start : start + bs]
+            max_len = max(len(encoded_examples[int(i)][0]) for i in batch_indices)
+            in_batch, mask_batch, lbl_batch = [], [], []
+            for ex_i in batch_indices:
+                f_ids, lbls = encoded_examples[int(ex_i)]
+                pad_len = max_len - len(f_ids)
+                in_batch.append(f_ids + [pad_id] * pad_len)
+                mask_batch.append([1] * len(f_ids) + [0] * pad_len)
+                lbl_batch.append(lbls + [-100] * pad_len)
+
+            in_t = torch.tensor(in_batch, dtype=torch.long, device=model.device)
+            mask_t = torch.tensor(mask_batch, dtype=torch.long, device=model.device)
+            lbl_t = torch.tensor(lbl_batch, dtype=torch.long, device=model.device)
+            out = model(input_ids=in_t, attention_mask=mask_t, labels=lbl_t)
             loss = out.loss / float(grad_accum)
             loss.backward()
             ep_loss += float(out.loss.item())
-            if step_i % grad_accum == 0 or step_i == len(order):
+            n_batches += 1
+            if b_idx % grad_accum == 0 or start + bs >= len(order):
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
-        print(f"[QLoRA] Epoch {ep}/{epochs} | Train Loss={ep_loss / max(1, len(order)):.4f}")
+        print(f"[QLoRA] Epoch {ep}/{epochs} | Train Loss={ep_loss / max(1, n_batches):.4f}")
 
     adapter_dir = out_dir / "qwen25_satfire_qlora"
     adapter_dir.mkdir(parents=True, exist_ok=True)
@@ -669,7 +731,8 @@ def plot_qlora_comparison(evals: List[Dict[str, Any]], base_burn: float, oracle_
     b_labels = ["No Action"] + short + ["Oracle"]
     b_vals = [base_burn] + [e["mean_burned_area_km2"] for e in evals] + [oracle_burn]
     b_colors = ["#94A3B8", "#F59E0B", "#FB923C", "#60A5FA", "#3B82F6", "#10B981", "#0F766E"]
-    axes[1].bar(b_labels, b_vals, color=b_colors, edgecolor="#1E293B")
+    axes[1].bar(range(len(b_labels)), b_vals, color=b_colors, edgecolor="#1E293B")
+    axes[1].set_xticks(range(len(b_labels)))
     axes[1].set_xticklabels(b_labels, rotation=18, ha="right", fontsize=8)
     axes[1].set_ylabel("Effective Physical Burned Area (km²)")
     axes[1].set_title("Physical Burned Area (Directive Violations Trigger Abort)")
@@ -691,6 +754,9 @@ def main() -> None:
     p.add_argument("--lora-r", type=int, default=16)
     p.add_argument("--lora-alpha", type=int, default=32)
     p.add_argument("--max-new-tokens", type=int, default=150)
+    p.add_argument("--train-batch-size", type=int, default=4)
+    p.add_argument("--eval-batch-size", type=int, default=6)
+    p.add_argument("--workers", type=int, default=0)
     p.add_argument("--out-dir", type=str, default="./outputs_system2_qlora")
     args = p.parse_args()
 
@@ -702,6 +768,7 @@ def main() -> None:
         train_samples=args.train_samples,
         num_test_fires=args.test_fires,
         seed=42,
+        workers=args.workers,
     )
     few_shot_ex = [train_data[0], train_data[1]]
 
@@ -716,12 +783,19 @@ def main() -> None:
     vram_mb = 0.0
     if args.backend == "hf":
         tok, peft_model, vram_mb = train_qlora_system2(
-            args.model, train_data, out_dir, epochs=args.epochs, lr=args.lr, lora_r=args.lora_r, lora_alpha=args.lora_alpha
+            args.model,
+            train_data,
+            out_dir,
+            epochs=args.epochs,
+            lr=args.lr,
+            lora_r=args.lora_r,
+            lora_alpha=args.lora_alpha,
+            batch_size=args.train_batch_size,
         )
         with peft_model.disable_adapter():
-            zs = evaluate_method(test_data, "Zero-Shot Qwen2.5", "zero_shot", "hf", args.max_new_tokens, (tok, peft_model))
-            fs = evaluate_method(test_data, "Few-Shot Qwen2.5 (2-Shot)", "few_shot", "hf", args.max_new_tokens, (tok, peft_model), few_shot_ex)
-        ql = evaluate_method(test_data, "QLoRA Qwen2.5 (Ours)", "qlora", "hf", args.max_new_tokens, (tok, peft_model))
+            zs = evaluate_method(test_data, "Zero-Shot Qwen2.5", "zero_shot", "hf", args.max_new_tokens, (tok, peft_model), eval_batch_size=args.eval_batch_size)
+            fs = evaluate_method(test_data, "Few-Shot Qwen2.5 (2-Shot)", "few_shot", "hf", args.max_new_tokens, (tok, peft_model), few_shot_ex, eval_batch_size=args.eval_batch_size)
+        ql = evaluate_method(test_data, "QLoRA Qwen2.5 (Ours)", "qlora", "hf", args.max_new_tokens, (tok, peft_model), eval_batch_size=args.eval_batch_size)
     else:
         zs = evaluate_method(test_data, "Zero-Shot Qwen2.5", "zero_shot", "mock")
         fs = evaluate_method(test_data, "Few-Shot Qwen2.5 (2-Shot)", "few_shot", "mock", few_shot_examples=few_shot_ex)
