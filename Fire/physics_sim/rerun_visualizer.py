@@ -10,8 +10,8 @@ import numpy as np
 from rothermel_solver import (
     BulldozerCrew,
     ContinuousWildfirePhysics,
-    build_california_palisades_terrain,
 )
+from export_web_3d_scene import build_palisades_sh7_terrain
 
 
 def compute_terrain_vertex_colors(sim: ContinuousWildfirePhysics) -> np.ndarray:
@@ -99,14 +99,15 @@ def run_rerun_simulation(
     mode: str = "save",
     out: str = "outputs/palisades_3d.rrd",
     steps: int = 72,
-    size: int = 96,
-    dt_min: float = 3.0,
+    size: int = 64,
+    dt_min: float = 2.4,
     seed: int = 42,
     enable_bulldozers: bool = True,
+    log_stride: int = 2,
     width: int = 1000,
     height: int = 680,
 ) -> Dict[str, Any]:
-    """Run ContinuousWildfirePhysics and stream 3D scene + telemetry to Rerun (serve, save, or notebook)."""
+    """Run ContinuousWildfirePhysics (SH7) and stream 3D scene + telemetry to Rerun (serve, save, or notebook)."""
     import rerun as rr
 
     if mode not in ("serve", "save", "notebook"):
@@ -117,38 +118,68 @@ def run_rerun_simulation(
         os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
         rr.save(out)
 
-    terrain = build_california_palisades_terrain(size=size)
-    sim = ContinuousWildfirePhysics(terrain, dt_min=dt_min, seed=seed)
+    terrain = build_palisades_sh7_terrain(size=size)
     n = terrain.size
+    sim = ContinuousWildfirePhysics(
+        terrain,
+        dt_min=dt_min,
+        seed=seed,
+        fuel_model=terrain.fuel_model,
+        ignition_rc=(int(0.18 * n), int(0.72 * n)),
+        ignition_radius_m=320.0,
+        enable_spotting=True,
+    )
 
     if enable_bulldozers:
-        crew_a = BulldozerCrew(
-            "Bulldozer_Alpha",
-            waypoints=[(int(0.45 * n), int(0.06 * n)), (int(0.62 * n), int(0.32 * n)), (int(0.84 * n), int(0.44 * n))],
-            width_cells=2,
-            speed_cells_per_step=2.5,
-            start_step=4,
+        scale = n / 64.0
+        sim.add_bulldozer_crew(
+            BulldozerCrew(
+                "Bulldozer_Alpha",
+                waypoints=[(int(12 * scale), int(28 * scale)), (int(24 * scale), int(40 * scale)), (int(34 * scale), int(48 * scale))],
+                width_cells=1,
+                speed_cells_per_step=2.5 * scale,
+                start_step=1,
+            )
         )
-        crew_b = BulldozerCrew(
-            "Bulldozer_Bravo",
-            waypoints=[(int(0.34 * n), int(0.28 * n)), (int(0.55 * n), int(0.52 * n))],
-            width_cells=2,
-            speed_cells_per_step=2.2,
-            start_step=6,
+        sim.add_bulldozer_crew(
+            BulldozerCrew(
+                "Bulldozer_Bravo",
+                waypoints=[(int(20 * scale), int(18 * scale)), (int(28 * scale), int(28 * scale)), (int(38 * scale), int(38 * scale))],
+                width_cells=1,
+                speed_cells_per_step=2.4 * scale,
+                start_step=2,
+            )
         )
-        sim.add_bulldozer_crew(crew_a)
-        sim.add_bulldozer_crew(crew_b)
+        sim.add_bulldozer_crew(
+            BulldozerCrew(
+                "Bulldozer_Charlie",
+                waypoints=[(int(26 * scale), int(12 * scale)), (int(34 * scale), int(24 * scale)), (int(44 * scale), int(34 * scale))],
+                width_cells=2,
+                speed_cells_per_step=2.6 * scale,
+                start_step=14,
+            )
+        )
 
     verts, tris = build_grid_mesh(terrain.elevation_m, terrain.cell_size_m)
     cs = terrain.cell_size_m
+    stride = max(1, log_stride) if mode == "notebook" else 1
+    use_partial_colors = hasattr(rr.Mesh3D, "from_fields")
+
+    if use_partial_colors:
+        rr.log("world/terrain", rr.Mesh3D(vertex_positions=verts, triangle_indices=tris), static=True)
 
     metrics: Dict[str, Any] = {}
-    for _ in range(steps):
+    for step_idx in range(steps):
         metrics = sim.step()
-        _set_sim_time(rr, metrics["time_min"] * 60.0)
+        if step_idx % stride != 0 and step_idx != steps - 1:
+            continue
 
+        _set_sim_time(rr, metrics["time_min"] * 60.0)
         colors = compute_terrain_vertex_colors(sim)
-        rr.log("world/terrain", rr.Mesh3D(vertex_positions=verts, triangle_indices=tris, vertex_colors=colors))
+        if use_partial_colors:
+            rr.log("world/terrain", rr.Mesh3D.from_fields(vertex_colors=colors))
+        else:
+            rr.log("world/terrain", rr.Mesh3D(vertex_positions=verts, triangle_indices=tris, vertex_colors=colors))
 
         # Log bulldozers
         dozer_pts = []
@@ -161,12 +192,12 @@ def run_rerun_simulation(
 
         # Log 3D spotting embers
         if sim.embers:
-            e_pts = [[e.c * cs, (n - 1 - e.r) * cs, e.z_m * 2.2] for e in sim.embers]
+            e_pts = [[e.c * cs, (n - 1 - e.r) * cs, e.z_m * 2.2] for e in sim.embers[:80]]
             rr.log("world/spotting_embers", rr.Points3D(e_pts, radii=110.0, colors=[[255, 220, 40]]))
 
         # Log 3D smoke plume
         if sim.smoke_parcels:
-            s_pts = [[p.c * cs, (n - 1 - p.r) * cs, p.z_m * 2.2] for p in sim.smoke_parcels]
+            s_pts = [[p.c * cs, (n - 1 - p.r) * cs, p.z_m * 2.2] for p in sim.smoke_parcels[:120]]
             rr.log("world/smoke_plume", rr.Points3D(s_pts, radii=260.0, colors=[[180, 185, 195]]))
 
         # Log coarse GOES 2 km thermal observation + telemetry scalars
@@ -180,7 +211,7 @@ def run_rerun_simulation(
     if mode == "notebook":
         rr.notebook_show(width=width, height=height)
 
-    print(f"Rerun 3D stream finished ({steps} steps, mode={mode}).")
+    print(f"Rerun 3D stream finished ({steps} steps, stride={stride}, mode={mode}).")
     return metrics
 
 
@@ -189,7 +220,7 @@ def main() -> None:
     parser.add_argument("--mode", choices=["serve", "save", "notebook"], default="save")
     parser.add_argument("--out", type=str, default="outputs/palisades_3d.rrd")
     parser.add_argument("--steps", type=int, default=72)
-    parser.add_argument("--size", type=int, default=96)
+    parser.add_argument("--size", type=int, default=64)
     parser.add_argument("--no-bulldozers", action="store_true", help="Disable dynamic bulldozer firebreak crews")
     args = parser.parse_args()
 
