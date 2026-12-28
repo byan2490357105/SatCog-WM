@@ -23,12 +23,12 @@ if str(PHYSICS_DIR) not in sys.path:
     sys.path.insert(0, str(PHYSICS_DIR))
 
 from dataset_bridge import export_neural_wm_dataset, terrain_to_static_ctx
+from export_web_3d_scene import build_palisades_sh7_terrain
 from model import SatFireJEPALoss, SatFireJEPAWorldModel
 from rothermel_solver import (
     BulldozerCrew,
     ContinuousWildfirePhysics,
     TerrainSpec,
-    build_california_palisades_terrain,
 )
 
 RESERVE_CANDIDATES: List[Tuple[str, List[Tuple[int, int]], int]] = [
@@ -98,6 +98,40 @@ def crew_to_action_tensor(
     return torch.from_numpy(act_seq)
 
 
+def rollout_open_loop_train(
+    model: SatFireJEPAWorldModel,
+    ctx: torch.Tensor,
+    g_prefix: torch.Tensor,
+    s_prefix: torch.Tensor,
+    a_seq: torch.Tensor,
+    w_seq: torch.Tensor,
+    prefix_steps: int = 2,
+) -> torch.Tensor:
+    """Assimilate prefix_steps with GOES, then roll open-loop through transition+probe (differentiable)."""
+    s32, s16 = model.encoder.encode_static(ctx)
+    b_sz, t_len = a_seq.shape[:2]
+    h = model.init_hidden(b_sz, ctx.device, spatial_size=ctx.shape[-1] // 4)
+    z = torch.zeros(b_sz, model.latent_ch, ctx.shape[-1] // 4, ctx.shape[-1] // 4, device=ctx.device)
+    prev_mu_p, prev_lv_p = None, None
+    for t in range(min(prefix_steps, t_len - 1)):
+        mu_q, _ = model.encoder.encode_obs(h, s16, g_prefix[:, t], s_prefix[:, t])
+        obs_vis = 1.0 - torch.nn.functional.interpolate(s_prefix[:, t], size=mu_q.shape[-2:], mode="nearest")
+        if t == 0 or prev_mu_p is None:
+            z = mu_q
+        else:
+            k_g = torch.sigmoid(model.kalman_gate(torch.cat([obs_vis, h], dim=1))) * obs_vis
+            z = k_g * mu_q + (1.0 - k_g) * prev_mu_p
+        h, prev_mu_p, prev_lv_p = model.transition(h, z, s16, a_seq[:, t], w_seq[:, t])
+
+    burn_logits = []
+    for t in range(prefix_steps, t_len):
+        h, mu_p, _ = model.transition(h, z, s16, a_seq[:, t], w_seq[:, t])
+        z = mu_p
+        _, burn_l, _ = model.probe(h, z, ctx, s32)
+        burn_logits.append(burn_l)
+    return torch.stack(burn_logits, dim=1)
+
+
 def train_causal_world_model(
     model: SatFireJEPAWorldModel,
     train_loader: DataLoader,
@@ -119,6 +153,8 @@ def train_causal_world_model(
         ep_loss = 0.0
         for batch in train_loader:
             ctx = batch["static_ctx"].to(device)
+            wui = batch["wui_value"].to(device)
+            wui_norm = wui / (wui.sum(dim=(-2, -1), keepdim=True) + 1e-8)
             g0, s0, a0, w0 = batch["goes_ctrl"].to(device), batch["smoke_ctrl"].to(device), batch["action_ctrl"].to(device), batch["wind_ctrl"].to(device)
             act0, burn0 = batch["active_ctrl"].to(device), batch["burned_ctrl"].to(device)
             g1, s1, a1, w1 = batch["goes_trt"].to(device), batch["smoke_trt"].to(device), batch["action_trt"].to(device), batch["wind_trt"].to(device)
@@ -130,8 +166,21 @@ def train_causal_world_model(
                 out1 = model.forward_sequence(ctx, g1, s1, a1, w1)
                 l0, _ = criterion(out0, act0, burn0, g0, smoke_mask=s0)
                 l1, _ = criterion(out1, act1, burn1, g1, smoke_mask=s1)
-                mono = criterion.counterfactual_monotonicity_loss(out0["burned_logits"], out1["burned_logits"])
-                loss = 0.5 * (l0 + l1) + mono_weight * mono
+
+                # Direct open-loop counterfactual supervision (no GOES cheating!)
+                ol_burn0 = rollout_open_loop_train(model, ctx, g0, s0, a0, w0, prefix_steps=2)
+                ol_burn1 = rollout_open_loop_train(model, ctx, g1, s1, a1, w1, prefix_steps=2)
+                ol_l0 = torch.nn.functional.binary_cross_entropy_with_logits(ol_burn0, burn0[:, 2:])
+                ol_l1 = torch.nn.functional.binary_cross_entropy_with_logits(ol_burn1, burn1[:, 2:])
+                mono = criterion.counterfactual_monotonicity_loss(ol_burn0, ol_burn1)
+
+                p0_fin = torch.sigmoid(ol_burn0[:, -1, 0])
+                p1_fin = torch.sigmoid(ol_burn1[:, -1, 0])
+                pred_ite = ((p0_fin - p1_fin) * wui_norm).sum(dim=(-2, -1)) * 100.0
+                true_ite = ((burn0[:, -1, 0] - burn1[:, -1, 0]) * wui_norm).sum(dim=(-2, -1)) * 100.0
+                ite_loss = torch.nn.functional.smooth_l1_loss(pred_ite, true_ite)
+
+                loss = 0.5 * (l0 + l1) + 0.8 * 0.5 * (ol_l0 + ol_l1) + mono_weight * mono + 0.05 * ite_loss
 
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
@@ -384,7 +433,7 @@ def main() -> None:
     ite_metrics = evaluate_counterfactual_ite(model, test_loader, device)
     print("Counterfactual ITE Evaluation:", {k: v for k, v in ite_metrics.items() if "list" not in k})
 
-    terrain = build_california_palisades_terrain(size=64)
+    terrain = build_palisades_sh7_terrain(size=64)
     seeds = [int(s.strip()) for s in args.eval_seeds.split(",") if s.strip()]
     closed_runs: Dict[str, List[Dict[str, object]]] = {"baseline": [], "static_plan": [], "neural_closed_loop": []}
     for s in seeds:

@@ -9,11 +9,11 @@ from typing import Optional
 import numpy as np
 from scipy.ndimage import zoom
 
+from export_web_3d_scene import build_palisades_sh7_terrain
 from rothermel_solver import (
     BulldozerCrew,
     ContinuousWildfirePhysics,
     TerrainSpec,
-    build_california_palisades_terrain,
 )
 
 
@@ -88,7 +88,15 @@ def _run_sim_episode(
     ignition_rc: tuple[int, int],
     crews: list[BulldozerCrew],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    sim = ContinuousWildfirePhysics(terrain, dt_min=3.0, seed=seed, ignition_rc=ignition_rc)
+    sim = ContinuousWildfirePhysics(
+        terrain,
+        dt_min=2.4,
+        seed=seed,
+        fuel_model=terrain.fuel_model,
+        ignition_rc=ignition_rc,
+        ignition_radius_m=320.0,
+        enable_spotting=True,
+    )
     for crew in crews:
         sim.add_bulldozer_crew(crew)
 
@@ -122,17 +130,17 @@ def export_neural_wm_dataset(
     real_terrain_path: Optional[str] = None,
     paired: bool = False,
 ) -> None:
-    """Export continuous Rothermel + bulldozer episodes as neural_wm-compatible .npz tensors.
+    """Export continuous Rothermel (SH7) + bulldozer episodes as neural_wm-compatible .npz tensors.
 
     When paired=True, generates num_episodes counterfactual pairs (2 * num_episodes total):
     even indices (2*i) are no-intervention controls and odd indices (2*i+1) apply randomized
-    downwind firebreak lines under identical ignition, wind, and seed.
+    1-2 crew downwind firebreak lines under identical ignition, wind, and seed.
     """
     rng = np.random.default_rng(seed)
     terrain = (
         load_wildfirespreadts_terrain(real_terrain_path, target_size=64)
         if real_terrain_path
-        else build_california_palisades_terrain(size=64)
+        else build_palisades_sh7_terrain(size=64)
     )
     static_single = terrain_to_static_ctx(terrain)
     wui_single = terrain.wui_value.astype(np.float32)
@@ -148,25 +156,36 @@ def export_neural_wm_dataset(
     burned_all = np.zeros((total_eps, seq_len, 1, 64, 64), dtype=np.float32)
 
     for i in range(num_episodes):
-        ign = (int(rng.integers(8, 22)), int(rng.integers(38, 54)))
-        r0 = int(np.clip(ign[0] + rng.integers(6, 16), 8, 50))
-        c0 = int(np.clip(ign[1] - rng.integers(14, 28), 4, 48))
-        r1 = int(np.clip(r0 + rng.integers(10, 22), 10, 60))
-        c1 = int(np.clip(c0 + rng.integers(8, 22), 6, 58))
-        crew = BulldozerCrew(
-            f"Crew_{i}",
-            waypoints=[(r0, c0), (r1, c1)],
+        ign = (int(rng.integers(9, 17)), int(rng.integers(42, 52)))
+        crew_main = BulldozerCrew(
+            f"CrewA_{i}",
+            waypoints=[(int(rng.integers(11, 16)), int(rng.integers(25, 31))), (int(rng.integers(22, 27)), int(rng.integers(37, 43))), (int(rng.integers(32, 37)), int(rng.integers(46, 51)))],
             width_cells=int(rng.choice([1, 2])),
             speed_cells_per_step=2.5,
-            start_step=int(rng.integers(1, 5)),
+            start_step=1,
+        )
+        crew_mid = BulldozerCrew(
+            f"CrewB_{i}",
+            waypoints=[(int(rng.integers(19, 24)), int(rng.integers(15, 21))), (int(rng.integers(27, 32)), int(rng.integers(25, 31))), (int(rng.integers(36, 41)), int(rng.integers(35, 41)))],
+            width_cells=int(rng.choice([1, 2])),
+            speed_cells_per_step=2.5,
+            start_step=2,
+        )
+        crew_reserve = BulldozerCrew(
+            f"CrewC_{i}",
+            waypoints=[(int(rng.integers(24, 30)), int(rng.integers(10, 16))), (int(rng.integers(33, 38)), int(rng.integers(22, 28))), (int(rng.integers(42, 47)), int(rng.integers(32, 38)))],
+            width_cells=2,
+            speed_cells_per_step=2.6,
+            start_step=int(rng.integers(4, 14)),
         )
         if paired:
+            crews_trt = [crew_main, crew_mid] if rng.random() < 0.45 else [crew_main, crew_mid, crew_reserve]
             g0, s0, a0, w0, act0, b0 = _run_sim_episode(terrain, seq_len, steps_per_frame, seed + i, ign, [])
-            g1, s1, a1, w1, act1, b1 = _run_sim_episode(terrain, seq_len, steps_per_frame, seed + i, ign, [crew])
+            g1, s1, a1, w1, act1, b1 = _run_sim_episode(terrain, seq_len, steps_per_frame, seed + i, ign, crews_trt)
             goes_all[2 * i], smoke_all[2 * i], action_all[2 * i], wind_all[2 * i], active_all[2 * i], burned_all[2 * i] = g0, s0, a0, w0, act0, b0
             goes_all[2 * i + 1], smoke_all[2 * i + 1], action_all[2 * i + 1], wind_all[2 * i + 1], active_all[2 * i + 1], burned_all[2 * i + 1] = g1, s1, a1, w1, act1, b1
         else:
-            crews = [crew] if rng.random() > 0.25 else []
+            crews = [crew_main, crew_mid] if rng.random() > 0.25 else []
             g, s, a, w, act, b = _run_sim_episode(terrain, seq_len, steps_per_frame, seed + i, ign, crews)
             goes_all[i], smoke_all[i], action_all[i], wind_all[i], active_all[i], burned_all[i] = g, s, a, w, act, b
 
