@@ -397,7 +397,7 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    npz_path = out_dir / f"paired_rothermel_{args.num_pairs}pairs.npz"
+    npz_path = out_dir / f"paired_rothermel_sh7_{args.num_pairs}pairs.npz"
     if not npz_path.exists():
         export_neural_wm_dataset(
             out_path=str(npz_path),

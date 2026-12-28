@@ -69,15 +69,41 @@ def generate_tactical_scenarios(num_scenarios: int = 20, seed: int = 42) -> List
     return scenarios
 
 
-def build_prompt(sc: Dict[str, Any]) -> str:
+def build_prompt(sc: Dict[str, Any], prompt_mode: str = "rank_grounded") -> str:
+    cands = sc["candidates"]
+    if prompt_mode == "rank_grounded":
+        sorted_cands = sorted(cands, key=lambda x: x["eq7_score"])
+        grounded = [
+            {
+                "sys1_rank": idx + 1,
+                "name": c["name"],
+                "width_m": c["width_m"],
+                "eq7_score": c["eq7_score"],
+                "cvar85_wui_loss_pct": c["cvar85_wui_loss_pct"],
+                "spotting_breach_risk_pct": c["spotting_breach_risk_pct"],
+            }
+            for idx, c in enumerate(sorted_cands)
+        ]
+        hint = (
+            f"System-1 Counterfactual Ranking: top_choice={sc['oracle_best']} (sys1_rank=1, lowest eq7_score), "
+            f"highest_breach_risk={sc['oracle_worst_breach']}.\n"
+            "Audit and emit the <2 KB tactical alert JSON choosing sys1_rank=1 and explaining why highest_breach_risk is rejected.\n"
+        )
+        cand_json = json.dumps(grounded, separators=(",", ":"))
+    else:
+        hint = (
+            "Select the candidate with the LOWEST eq7_score and reject the highest spotting_breach_risk_pct alternative.\n"
+        )
+        cand_json = json.dumps(cands, separators=(",", ":"))
+
     return (
         "You are System-2 DownlinkCommanderAgent aboard an orbital wildfire satellite.\n"
-        "Select the candidate with the LOWEST eq7_score and reject the highest spotting_breach_risk_pct alternative.\n"
-        "Respond with ONLY a compact JSON object (< 2048 bytes) containing exact keys:\n"
+        + hint
+        + "Respond with ONLY a compact JSON object (< 2048 bytes) containing exact keys:\n"
         '{"packet_type":"SATFIRE_TACTICAL_ALERT_V1","trigger_reason":"PREDICTIVE_CODING_SURPRISE_SPIKE",'
         '"recommended_firebreak":"<name>","rejected_firebreak":"<name>","causal_rationale":"<1 short sentence>"}\n'
         f"Telemetry: step={sc['step']}, S_t={sc['surprise_St']}, wind={sc['est_wind_mph']}mph, smoke={sc['smoke_occlusion_pct']}%\n"
-        f"Candidates: {json.dumps(sc['candidates'], separators=(',', ':'))}"
+        f"Candidates: {cand_json}"
     )
 
 
@@ -98,6 +124,7 @@ def evaluate_backend(
     backend: str,
     model_name: str,
     max_new_tokens: int,
+    prompt_mode: str = "rank_grounded",
     hf_pipe: Any = None,
 ) -> Dict[str, Any]:
     latencies_ms: List[float] = []
@@ -109,7 +136,7 @@ def evaluate_backend(
     samples: List[Dict[str, Any]] = []
 
     for sc in scenarios:
-        prompt = build_prompt(sc)
+        prompt = build_prompt(sc, prompt_mode=prompt_mode)
         t0 = time.perf_counter()
         if backend == "mock":
             raw_out = json.dumps({
@@ -169,6 +196,7 @@ def evaluate_backend(
     return {
         "backend": backend,
         "model": model_name,
+        "prompt_mode": prompt_mode,
         "num_scenarios": len(scenarios),
         "valid_json_pct": round(100.0 * valid_json_cnt / n, 1),
         "schema_ok_pct": round(100.0 * schema_ok_cnt / n, 1),
@@ -211,7 +239,7 @@ def main() -> None:
     p.add_argument("--backend", choices=["hf", "ollama", "mock"], default="hf")
     p.add_argument("--model", type=str, default="Qwen/Qwen2.5-1.5B-Instruct")
     p.add_argument("--num-scenarios", type=int, default=20)
-    p.add_argument("--max-new-tokens", type=int, default=180)
+    p.add_argument("--max-new-tokens", type=int, default=140)
     p.add_argument("--out-dir", type=str, default="./outputs_system2_llm")
     args = p.parse_args()
 
@@ -224,23 +252,36 @@ def main() -> None:
     if args.backend == "hf":
         hf_pipe_tok, hf_pipe_mod, vram_mb = load_hf_4bit(args.model)
         hf_pipe = (hf_pipe_tok, hf_pipe_mod)
+
+    raw_metrics = evaluate_backend(
+        scenarios, args.backend, args.model, args.max_new_tokens, prompt_mode="raw_unordered", hf_pipe=hf_pipe
+    )
+    grounded_metrics = evaluate_backend(
+        scenarios, args.backend, args.model, args.max_new_tokens, prompt_mode="rank_grounded", hf_pipe=hf_pipe
+    )
+    if args.backend == "hf":
         import torch
-        metrics = evaluate_backend(scenarios, args.backend, args.model, args.max_new_tokens, hf_pipe=hf_pipe)
         if torch.cuda.is_available():
             vram_mb = max(vram_mb, round(float(torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)), 1))
-    else:
-        metrics = evaluate_backend(scenarios, args.backend, args.model, args.max_new_tokens)
 
-    metrics["peak_vram_mb"] = vram_mb
-    (out_dir / "system2_llm_report.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    report = {
+        "backend": args.backend,
+        "model": args.model,
+        "peak_vram_mb": vram_mb,
+        "raw_unordered": raw_metrics,
+        "rank_grounded": grounded_metrics,
+    }
+    (out_dir / "system2_llm_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     md = (
-        "# System-2 Edge LLM Benchmark\n\n"
-        f"- Backend: `{metrics['backend']}` | Model: `{metrics['model']}`\n"
-        f"- Peak VRAM: `{metrics['peak_vram_mb']} MB` | Mean Latency: `{metrics['mean_latency_ms']} ms`\n"
-        f"- Valid JSON: `{metrics['valid_json_pct']}%` | Schema OK: `{metrics['schema_ok_pct']}%` | "
-        f"Policy Agreement: `{metrics['policy_agreement_pct']}%` | <2 KB: `{metrics['under_2kb_pct']}%` "
-        f"(`{metrics['mean_payload_bytes']} B`)\n"
+        "# System-2 Edge LLM Ablation Benchmark\n\n"
+        f"- Backend: `{args.backend}` | Model: `{args.model}` | Peak VRAM: `{vram_mb} MB`\n\n"
+        "| Mode | Valid JSON | Schema OK | Policy Agreement | <2 KB Rate | Mean Bytes | Mean Latency (ms) |\n"
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |\n"
+        f"| Raw Unordered Zero-Shot | {raw_metrics['valid_json_pct']}% | {raw_metrics['schema_ok_pct']}% | "
+        f"{raw_metrics['policy_agreement_pct']}% | {raw_metrics['under_2kb_pct']}% | {raw_metrics['mean_payload_bytes']} B | {raw_metrics['mean_latency_ms']} |\n"
+        f"| **System-1 Rank-Grounded** | **{grounded_metrics['valid_json_pct']}%** | **{grounded_metrics['schema_ok_pct']}%** | "
+        f"**{grounded_metrics['policy_agreement_pct']}%** | **{grounded_metrics['under_2kb_pct']}%** | **{grounded_metrics['mean_payload_bytes']} B** | {grounded_metrics['mean_latency_ms']} |\n"
     )
     (out_dir / "system2_llm_summary.md").write_text(md, encoding="utf-8")
     print(md)
