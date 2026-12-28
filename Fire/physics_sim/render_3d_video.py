@@ -14,10 +14,10 @@ import matplotlib.pyplot as plt
 from matplotlib.colors import LightSource
 import numpy as np
 
+from export_web_3d_scene import build_palisades_sh7_terrain
 from rothermel_solver import (
     BulldozerCrew,
     ContinuousWildfirePhysics,
-    build_california_palisades_terrain,
 )
 
 
@@ -180,29 +180,51 @@ def render_frame(
     return buf
 
 
-def main() -> None:
-    os.makedirs("outputs", exist_ok=True)
-    terrain = build_california_palisades_terrain(size=96)
-    sim = ContinuousWildfirePhysics(terrain, dt_min=3.0, seed=42)
+def render_3d_storyboard_and_video(
+    out_dir: str = "outputs",
+    steps: int = 72,
+    size: int = 64,
+    make_video: bool = True,
+) -> Path:
+    """Render SH7 3D perspective storyboard (and optional HD MP4 video) without requiring Rerun."""
+    os.makedirs(out_dir, exist_ok=True)
+    terrain = build_palisades_sh7_terrain(size=size)
     n = terrain.size
-
-    # Two coordinated bulldozer crews excavating a wide ridge + WUI perimeter firebreak.
+    scale = n / 64.0
+    sim = ContinuousWildfirePhysics(
+        terrain,
+        dt_min=2.4,
+        seed=42,
+        fuel_model=terrain.fuel_model,
+        ignition_rc=(int(0.18 * n), int(0.72 * n)),
+        ignition_radius_m=320.0,
+        enable_spotting=True,
+    )
     sim.add_bulldozer_crew(
         BulldozerCrew(
             "Bulldozer_Alpha",
-            waypoints=[(int(0.45 * n), int(0.06 * n)), (int(0.60 * n), int(0.32 * n)), (int(0.84 * n), int(0.44 * n))],
-            width_cells=2,
-            speed_cells_per_step=2.8,
-            start_step=4,
+            waypoints=[(int(12 * scale), int(28 * scale)), (int(24 * scale), int(40 * scale)), (int(34 * scale), int(48 * scale))],
+            width_cells=1,
+            speed_cells_per_step=2.5 * scale,
+            start_step=1,
         )
     )
     sim.add_bulldozer_crew(
         BulldozerCrew(
             "Bulldozer_Bravo",
-            waypoints=[(int(0.32 * n), int(0.28 * n)), (int(0.54 * n), int(0.52 * n))],
+            waypoints=[(int(20 * scale), int(18 * scale)), (int(28 * scale), int(28 * scale)), (int(38 * scale), int(38 * scale))],
+            width_cells=1,
+            speed_cells_per_step=2.4 * scale,
+            start_step=2,
+        )
+    )
+    sim.add_bulldozer_crew(
+        BulldozerCrew(
+            "Bulldozer_Charlie",
+            waypoints=[(int(26 * scale), int(12 * scale)), (int(34 * scale), int(24 * scale)), (int(44 * scale), int(34 * scale))],
             width_cells=2,
-            speed_cells_per_step=2.4,
-            start_step=6,
+            speed_cells_per_step=2.6 * scale,
+            start_step=14,
         )
     )
 
@@ -213,62 +235,58 @@ def main() -> None:
     Z = terrain.elevation_m
     ls = LightSource(azdeg=315, altdeg=42)
 
-    ffmpeg_exe = find_ffmpeg()
-    mp4_path = os.path.join("outputs", "california_3d_physics_demo.mp4")
-    cmd = [
-        ffmpeg_exe,
-        "-y",
-        "-f", "rawvideo",
-        "-vcodec", "rawvideo",
-        "-s", "1280x720",
-        "-pix_fmt", "rgb24",
-        "-r", "10",
-        "-i", "-",
-        "-c:v", "libx264",
-        "-pix_fmt", "yuv420p",
-        "-crf", "20",
-        mp4_path,
-    ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    proc = None
+    mp4_path = os.path.join(out_dir, "california_3d_physics_demo.mp4")
+    if make_video:
+        ffmpeg_exe = find_ffmpeg()
+        cmd = [
+            ffmpeg_exe, "-y", "-f", "rawvideo", "-vcodec", "rawvideo",
+            "-s", "1280x720", "-pix_fmt", "rgb24", "-r", "10", "-i", "-",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", mp4_path,
+        ]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
-    key_steps = {4, 14, 24, 36, 52, 70}
+    key_steps = {4, 14, 24, 36, 52, min(70, steps - 1)}
     key_frames = []
-    total_steps = 72
-
-    for s in range(total_steps):
+    for s in range(steps):
         m = sim.step()
-        rgb = render_frame(sim, ls, X, Y, Z)
+        if make_video or s in key_steps:
+            rgb = render_frame(sim, ls, X, Y, Z)
+            if proc is not None and proc.stdin is not None:
+                proc.stdin.write(rgb.tobytes())
+            if s in key_steps:
+                key_frames.append((m["time_min"], m["wind_mph"], m["wui_protected_pct"], m["firebreak_progress_pct"], rgb))
+
+    if proc is not None:
         if proc.stdin is not None:
-            proc.stdin.write(rgb.tobytes())
-        if s in key_steps:
-            key_frames.append((m["time_min"], m["wind_mph"], m["wui_protected_pct"], m["firebreak_progress_pct"], rgb))
+            proc.stdin.close()
+        stderr_out = proc.stderr.read().decode("utf-8", errors="ignore") if proc.stderr else ""
+        ret = proc.wait()
+        if ret != 0:
+            raise RuntimeError(f"ffmpeg failed ({ret}): {stderr_out}")
 
-    if proc.stdin is not None:
-        proc.stdin.close()
-    stderr_out = proc.stderr.read().decode("utf-8", errors="ignore") if proc.stderr else ""
-    ret = proc.wait()
-    if ret != 0:
-        raise RuntimeError(f"ffmpeg failed ({ret}): {stderr_out}")
-
-    # Save 6-panel chronological storyboard PNG for instant visual inspection.
     fig, axes = plt.subplots(2, 3, figsize=(16, 9), dpi=130)
     for ax, (t_min, w_mph, wui_p, fb_p, img) in zip(axes.ravel(), key_frames):
         ax.imshow(img)
         ax.set_title(f"t={t_min:.0f} min | Wind={w_mph:.0f} mph | FB={fb_p:.0f}% | WUI={wui_p:.1f}%", fontsize=9.5)
         ax.axis("off")
     plt.tight_layout()
-    kf_path = os.path.join("outputs", "california_3d_keyframes.png")
-    plt.savefig(kf_path, bbox_inches="tight")
+    sb_path = Path(out_dir) / "palisades_3d_storyboard.png"
+    plt.savefig(sb_path, bbox_inches="tight")
     plt.close(fig)
 
     final_m = sim.history[-1]
     print(
-        f"3D Physics Demo Complete ({total_steps} steps = {final_m['time_min']:.0f} min): "
+        f"3D Physics Demo Complete ({steps} steps = {final_m['time_min']:.0f} min): "
         f"WUI Protected={final_m['wui_protected_pct']:.1f}% | Burned={final_m['burned_area_km2']:.2f} km2 | "
         f"Firebreak={final_m['firebreak_progress_pct']:.0f}%"
     )
-    print(f"Saved HD MP4: {mp4_path} ({os.path.getsize(mp4_path) / 1024:.1f} KB)")
-    print(f"Saved Storyboard: {kf_path}")
+    return sb_path
+
+
+def main() -> None:
+    sb = render_3d_storyboard_and_video(out_dir="outputs", steps=72, size=64, make_video=True)
+    print(f"Saved Storyboard: {sb}")
 
 
 if __name__ == "__main__":
