@@ -12,9 +12,10 @@ class ConvBlock(nn.Module):
     def __init__(self, in_ch: int, out_ch: int, kernel_size: int = 3, stride: int = 1, dilation: int = 1) -> None:
         super().__init__()
         pad = ((kernel_size - 1) // 2) * dilation
+        groups = next(g for g in range(min(8, out_ch), 0, -1) if out_ch % g == 0)
         self.net = nn.Sequential(
             nn.Conv2d(in_ch, out_ch, kernel_size, stride=stride, padding=pad, dilation=dilation, bias=False),
-            nn.GroupNorm(num_groups=min(8, out_ch), num_channels=out_ch),
+            nn.GroupNorm(num_groups=groups, num_channels=out_ch),
             nn.SiLU(inplace=True),
         )
 

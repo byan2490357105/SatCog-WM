@@ -824,7 +824,7 @@ def main() -> None:
         unet = UNet2DBaseline()
         if args.matched_params:
             convlstm = ConvLSTMBaseline(hid=128)
-            utae = UTAEBaseline(base_ch=52)
+            utae = UTAEBaseline(base_ch=56)
             simvp = SimVPBaseline(hid=160)
         else:
             convlstm = ConvLSTMBaseline()
