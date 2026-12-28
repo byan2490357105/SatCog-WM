@@ -70,6 +70,49 @@ def load_wildfirespreadts_terrain(path: str, target_size: int = 96) -> TerrainSp
     )
 
 
+def terrain_to_static_ctx(terrain: TerrainSpec) -> np.ndarray:
+    """Convert a 64x64 TerrainSpec into normalized (5, 64, 64) static_ctx for SatFireJEPAWorldModel."""
+    fuel = (terrain.fuel_kg_m2 / 3.0).astype(np.float32)
+    elev = (terrain.elevation_m / 1000.0).astype(np.float32)
+    sr = np.clip(terrain.slope_r, -1.0, 1.0).astype(np.float32)
+    sc = np.clip(terrain.slope_c, -1.0, 1.0).astype(np.float32)
+    wui = (terrain.wui_value / (float(terrain.wui_value.max()) + 1e-8)).astype(np.float32)
+    return np.stack([fuel, elev, sr, sc, wui], axis=0)
+
+
+def _run_sim_episode(
+    terrain: TerrainSpec,
+    seq_len: int,
+    steps_per_frame: int,
+    seed: int,
+    ignition_rc: tuple[int, int],
+    crews: list[BulldozerCrew],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    sim = ContinuousWildfirePhysics(terrain, dt_min=3.0, seed=seed, ignition_rc=ignition_rc)
+    for crew in crews:
+        sim.add_bulldozer_crew(crew)
+
+    goes_ep = np.zeros((seq_len, 1, 8, 8), dtype=np.float32)
+    smoke_ep = np.zeros((seq_len, 1, 8, 8), dtype=np.float32)
+    action_ep = np.zeros((seq_len, 2, 64, 64), dtype=np.float32)
+    wind_ep = np.zeros((seq_len, 3), dtype=np.float32)
+    active_ep = np.zeros((seq_len, 1, 64, 64), dtype=np.float32)
+    burned_ep = np.zeros((seq_len, 1, 64, 64), dtype=np.float32)
+
+    for t in range(seq_len):
+        for _ in range(steps_per_frame):
+            sim.step()
+        wind_mph, wr, wc = sim.wind_schedule(sim.step_idx)
+        goes_ep[t, 0] = sim.last_goes_8x8
+        smoke_ep[t, 0] = sim.last_smoke_8x8
+        action_ep[t, 0] = sim.firebreak_mask.astype(np.float32)
+        action_ep[t, 1] = sim.firebreak_mask.astype(np.float32) * 0.5
+        wind_ep[t] = np.array([wind_mph / 100.0, wr, wc], dtype=np.float32)
+        active_ep[t, 0] = (sim.state == sim.STATE_ACTIVE).astype(np.float32)
+        burned_ep[t, 0] = sim.burned_mask.astype(np.float32)
+    return goes_ep, smoke_ep, action_ep, wind_ep, active_ep, burned_ep
+
+
 def export_neural_wm_dataset(
     out_path: str,
     num_episodes: int = 8,
@@ -77,62 +120,71 @@ def export_neural_wm_dataset(
     steps_per_frame: int = 5,
     seed: int = 42,
     real_terrain_path: Optional[str] = None,
+    paired: bool = False,
 ) -> None:
-    """Export continuous Rothermel + bulldozer episodes as neural_wm-compatible .npz tensors."""
+    """Export continuous Rothermel + bulldozer episodes as neural_wm-compatible .npz tensors.
+
+    When paired=True, generates num_episodes counterfactual pairs (2 * num_episodes total):
+    even indices (2*i) are no-intervention controls and odd indices (2*i+1) apply randomized
+    downwind firebreak lines under identical ignition, wind, and seed.
+    """
     rng = np.random.default_rng(seed)
     terrain = (
         load_wildfirespreadts_terrain(real_terrain_path, target_size=64)
         if real_terrain_path
         else build_california_palisades_terrain(size=64)
     )
+    static_single = terrain_to_static_ctx(terrain)
+    wui_single = terrain.wui_value.astype(np.float32)
 
-    goes_all = np.zeros((num_episodes, seq_len, 1, 8, 8), dtype=np.float32)
-    smoke_all = np.zeros((num_episodes, seq_len, 1, 8, 8), dtype=np.float32)
-    action_all = np.zeros((num_episodes, seq_len, 2, 64, 64), dtype=np.float32)
-    wind_all = np.zeros((num_episodes, seq_len, 3), dtype=np.float32)
-    active_all = np.zeros((num_episodes, seq_len, 1, 64, 64), dtype=np.float32)
-    burned_all = np.zeros((num_episodes, seq_len, 1, 64, 64), dtype=np.float32)
+    total_eps = num_episodes * 2 if paired else num_episodes
+    static_all = np.repeat(static_single[None, ...], total_eps, axis=0)
+    wui_all = np.repeat(wui_single[None, ...], total_eps, axis=0)
+    goes_all = np.zeros((total_eps, seq_len, 1, 8, 8), dtype=np.float32)
+    smoke_all = np.zeros((total_eps, seq_len, 1, 8, 8), dtype=np.float32)
+    action_all = np.zeros((total_eps, seq_len, 2, 64, 64), dtype=np.float32)
+    wind_all = np.zeros((total_eps, seq_len, 3), dtype=np.float32)
+    active_all = np.zeros((total_eps, seq_len, 1, 64, 64), dtype=np.float32)
+    burned_all = np.zeros((total_eps, seq_len, 1, 64, 64), dtype=np.float32)
 
     for i in range(num_episodes):
-        sim = ContinuousWildfirePhysics(terrain, dt_min=3.0, seed=seed + i)
-        if rng.random() > 0.25:
-            r0 = int(rng.integers(20, 42))
-            c0 = int(rng.integers(6, 26))
-            r1 = int(np.clip(r0 + rng.integers(10, 20), 0, 63))
-            c1 = int(np.clip(c0 + rng.integers(12, 26), 0, 63))
-            sim.add_bulldozer_crew(
-                BulldozerCrew(
-                    f"Crew_{i}",
-                    waypoints=[(r0, c0), (r1, c1)],
-                    width_cells=int(rng.choice([1, 2])),
-                    speed_cells_per_step=2.2,
-                    start_step=int(rng.integers(1, 6)),
-                )
-            )
-
-        for t in range(seq_len):
-            for _ in range(steps_per_frame):
-                m = sim.step()
-            wind_mph, wr, wc = sim.wind_schedule(sim.step_idx)
-            goes_all[i, t, 0] = sim.last_goes_8x8
-            smoke_all[i, t, 0] = sim.last_smoke_8x8
-            action_all[i, t, 0] = sim.firebreak_mask.astype(np.float32)
-            action_all[i, t, 1] = sim.firebreak_mask.astype(np.float32) * 0.5
-            wind_all[i, t] = np.array([wind_mph / 100.0, wr, wc], dtype=np.float32)
-            active_all[i, t, 0] = (sim.state == sim.STATE_ACTIVE).astype(np.float32)
-            burned_all[i, t, 0] = sim.burned_mask.astype(np.float32)
+        ign = (int(rng.integers(8, 22)), int(rng.integers(38, 54)))
+        r0 = int(np.clip(ign[0] + rng.integers(6, 16), 8, 50))
+        c0 = int(np.clip(ign[1] - rng.integers(14, 28), 4, 48))
+        r1 = int(np.clip(r0 + rng.integers(10, 22), 10, 60))
+        c1 = int(np.clip(c0 + rng.integers(8, 22), 6, 58))
+        crew = BulldozerCrew(
+            f"Crew_{i}",
+            waypoints=[(r0, c0), (r1, c1)],
+            width_cells=int(rng.choice([1, 2])),
+            speed_cells_per_step=2.5,
+            start_step=int(rng.integers(1, 5)),
+        )
+        if paired:
+            g0, s0, a0, w0, act0, b0 = _run_sim_episode(terrain, seq_len, steps_per_frame, seed + i, ign, [])
+            g1, s1, a1, w1, act1, b1 = _run_sim_episode(terrain, seq_len, steps_per_frame, seed + i, ign, [crew])
+            goes_all[2 * i], smoke_all[2 * i], action_all[2 * i], wind_all[2 * i], active_all[2 * i], burned_all[2 * i] = g0, s0, a0, w0, act0, b0
+            goes_all[2 * i + 1], smoke_all[2 * i + 1], action_all[2 * i + 1], wind_all[2 * i + 1], active_all[2 * i + 1], burned_all[2 * i + 1] = g1, s1, a1, w1, act1, b1
+        else:
+            crews = [crew] if rng.random() > 0.25 else []
+            g, s, a, w, act, b = _run_sim_episode(terrain, seq_len, steps_per_frame, seed + i, ign, crews)
+            goes_all[i], smoke_all[i], action_all[i], wind_all[i], active_all[i], burned_all[i] = g, s, a, w, act, b
 
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     np.savez_compressed(
         out_path,
+        static_ctx=static_all,
+        wui_value=wui_all,
         goes=goes_all,
         smoke=smoke_all,
         action=action_all,
         wind=wind_all,
         active=active_all,
         burned=burned_all,
+        is_paired=np.array([paired], dtype=bool),
     )
-    print(f"Exported {num_episodes} continuous-physics episodes to {out_path} (shape={burned_all.shape})")
+    tag = "paired counterfactual " if paired else ""
+    print(f"Exported {total_eps} {tag}continuous-physics episodes to {out_path} (shape={burned_all.shape})")
 
 
 def main() -> None:
@@ -140,12 +192,14 @@ def main() -> None:
     p.add_argument("--export-sample", type=str, default="outputs/simcf_physics_sample.npz")
     p.add_argument("--episodes", type=int, default=4)
     p.add_argument("--wildfirespreadts-file", type=str, default="")
+    p.add_argument("--paired", action="store_true", help="Export paired control/intervention episodes")
     args = p.parse_args()
 
     export_neural_wm_dataset(
         out_path=args.export_sample,
         num_episodes=args.episodes,
         real_terrain_path=args.wildfirespreadts_file or None,
+        paired=args.paired,
     )
 
 

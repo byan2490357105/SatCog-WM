@@ -1,0 +1,439 @@
+"""Experiment 2B: Paired Rothermel Counterfactual Training & True Neural Closed-Loop Intervention."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, Dataset
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+FIRE_DIR = SCRIPT_DIR.parent
+PHYSICS_DIR = FIRE_DIR / "physics_sim"
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+if str(PHYSICS_DIR) not in sys.path:
+    sys.path.insert(0, str(PHYSICS_DIR))
+
+from dataset_bridge import export_neural_wm_dataset, terrain_to_static_ctx
+from model import SatFireJEPALoss, SatFireJEPAWorldModel
+from rothermel_solver import (
+    BulldozerCrew,
+    ContinuousWildfirePhysics,
+    TerrainSpec,
+    build_california_palisades_terrain,
+)
+
+RESERVE_CANDIDATES: List[Tuple[str, List[Tuple[int, int]], int]] = [
+    ("CloseIn_Upper_50m", [(16, 36), (28, 46)], 1),
+    ("MidCanyon_Line_100m", [(26, 12), (34, 24), (44, 34)], 2),
+    ("WUI_InnerShield_100m", [(36, 4), (42, 16), (48, 28), (58, 34)], 2),
+    ("Coastal_Fallback_100m", [(42, 2), (50, 14), (58, 24)], 2),
+]
+
+
+class PairedPhysicsDataset(Dataset):
+    """Loads paired (control vs firebreak) Rothermel episodes from .npz."""
+
+    def __init__(self, npz_data: Dict[str, np.ndarray], pair_indices: np.ndarray) -> None:
+        self.static_ctx = npz_data["static_ctx"]
+        self.wui_value = npz_data["wui_value"]
+        self.goes = npz_data["goes"]
+        self.smoke = npz_data["smoke"]
+        self.action = npz_data["action"]
+        self.wind = npz_data["wind"]
+        self.active = npz_data["active"]
+        self.burned = npz_data["burned"]
+        self.pair_indices = pair_indices
+
+    def __len__(self) -> int:
+        return len(self.pair_indices)
+
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        p = int(self.pair_indices[idx])
+        i0, i1 = 2 * p, 2 * p + 1
+        return {
+            "static_ctx": torch.from_numpy(self.static_ctx[i0]),
+            "wui_value": torch.from_numpy(self.wui_value[i0]),
+            "goes_ctrl": torch.from_numpy(self.goes[i0]),
+            "smoke_ctrl": torch.from_numpy(self.smoke[i0]),
+            "action_ctrl": torch.from_numpy(self.action[i0]),
+            "wind_ctrl": torch.from_numpy(self.wind[i0]),
+            "active_ctrl": torch.from_numpy(self.active[i0]),
+            "burned_ctrl": torch.from_numpy(self.burned[i0]),
+            "goes_trt": torch.from_numpy(self.goes[i1]),
+            "smoke_trt": torch.from_numpy(self.smoke[i1]),
+            "action_trt": torch.from_numpy(self.action[i1]),
+            "wind_trt": torch.from_numpy(self.wind[i1]),
+            "active_trt": torch.from_numpy(self.active[i1]),
+            "burned_trt": torch.from_numpy(self.burned[i1]),
+        }
+
+
+def crew_to_action_tensor(
+    name: str,
+    pts: List[Tuple[int, int]],
+    width: int,
+    base_mask: np.ndarray,
+    horizon: int,
+    n: int = 64,
+) -> torch.Tensor:
+    """Build (1, horizon, 2, 64, 64) action tensor combining existing + candidate firebreak."""
+    mask = base_mask.copy()
+    crew = BulldozerCrew(name, waypoints=pts, width_cells=width, speed_cells_per_step=2.6, start_step=0)
+    half = max(0, width - 1)
+    for r, c in crew._path:
+        r0, r1 = max(0, r - half), min(n, r + half + 1)
+        c0, c1 = max(0, c - half), min(n, c + half + 1)
+        mask[r0:r1, c0:c1] = 1.0
+    act_frame = np.stack([mask, mask * (0.5 * width)], axis=0).astype(np.float32)
+    act_seq = np.repeat(act_frame[None, None, ...], horizon, axis=1)
+    return torch.from_numpy(act_seq)
+
+
+def train_causal_world_model(
+    model: SatFireJEPAWorldModel,
+    train_loader: DataLoader,
+    epochs: int,
+    lr: float,
+    mono_weight: float,
+    use_amp: bool,
+    device: torch.device,
+    save_path: Path,
+) -> float:
+    criterion = SatFireJEPALoss()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp and device.type == "cuda")
+
+    best_loss = float("inf")
+    for ep in range(1, epochs + 1):
+        model.train()
+        ep_loss = 0.0
+        for batch in train_loader:
+            ctx = batch["static_ctx"].to(device)
+            g0, s0, a0, w0 = batch["goes_ctrl"].to(device), batch["smoke_ctrl"].to(device), batch["action_ctrl"].to(device), batch["wind_ctrl"].to(device)
+            act0, burn0 = batch["active_ctrl"].to(device), batch["burned_ctrl"].to(device)
+            g1, s1, a1, w1 = batch["goes_trt"].to(device), batch["smoke_trt"].to(device), batch["action_trt"].to(device), batch["wind_trt"].to(device)
+            act1, burn1 = batch["active_trt"].to(device), batch["burned_trt"].to(device)
+
+            optimizer.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", enabled=use_amp and device.type == "cuda"):
+                out0 = model.forward_sequence(ctx, g0, s0, a0, w0)
+                out1 = model.forward_sequence(ctx, g1, s1, a1, w1)
+                l0, _ = criterion(out0, act0, burn0, g0, smoke_mask=s0)
+                l1, _ = criterion(out1, act1, burn1, g1, smoke_mask=s1)
+                mono = criterion.counterfactual_monotonicity_loss(out0["burned_logits"], out1["burned_logits"])
+                loss = 0.5 * (l0 + l1) + mono_weight * mono
+
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            scaler.step(optimizer)
+            scaler.update()
+            ep_loss += float(loss.item())
+
+        scheduler.step()
+        avg_l = ep_loss / max(1, len(train_loader))
+        if avg_l < best_loss:
+            best_loss = avg_l
+            torch.save({"model": model.state_dict(), "epoch": ep, "loss": best_loss}, save_path)
+        if ep == 1 or ep % 5 == 0 or ep == epochs:
+            print(f"[CausalTrain] Epoch {ep:02d}/{epochs} | Loss={avg_l:.4f}")
+    return best_loss
+
+
+@torch.no_grad()
+def evaluate_counterfactual_ite(
+    model: SatFireJEPAWorldModel,
+    test_loader: DataLoader,
+    device: torch.device,
+) -> Dict[str, object]:
+    """Evaluate counterfactual Individual Treatment Effect (ITE) accuracy on held-out pairs."""
+    model.eval()
+    pred_ites: List[float] = []
+    true_ites: List[float] = []
+    mono_violations = 0
+    total_pairs = 0
+
+    for batch in test_loader:
+        ctx = batch["static_ctx"].to(device)
+        wui = batch["wui_value"].to(device)
+        wui_norm = wui / (wui.sum(dim=(-2, -1), keepdim=True) + 1e-8)
+
+        # Assimilate prefix t=0..1, then roll out t=2..T-1 counterfactually
+        g0, s0, a0, w0 = batch["goes_ctrl"].to(device), batch["smoke_ctrl"].to(device), batch["action_ctrl"].to(device), batch["wind_ctrl"].to(device)
+        a1, w1 = batch["action_trt"].to(device), batch["wind_trt"].to(device)
+        burn0, burn1 = batch["burned_ctrl"].to(device), batch["burned_trt"].to(device)
+
+        s32, s16 = model.encoder.encode_static(ctx)
+        b_sz, t_len = g0.shape[:2]
+        h = model.init_hidden(b_sz, device, spatial_size=ctx.shape[-1] // 4)
+        z = torch.zeros(b_sz, model.latent_ch, ctx.shape[-1] // 4, ctx.shape[-1] // 4, device=device)
+        prev_mu_p, prev_lv_p = None, None
+        for t in range(min(2, t_len - 1)):
+            mu_q, lv_q = model.encoder.encode_obs(h, s16, g0[:, t], s0[:, t])
+            obs_vis = 1.0 - torch.nn.functional.interpolate(s0[:, t], size=mu_q.shape[-2:], mode="nearest")
+            if t == 0 or prev_mu_p is None:
+                z = mu_q
+            else:
+                k_g = torch.sigmoid(model.kalman_gate(torch.cat([obs_vis, h], dim=1))) * obs_vis
+                z = k_g * mu_q + (1.0 - k_g) * prev_mu_p
+            h, prev_mu_p, prev_lv_p = model.transition(h, z, s16, a0[:, t], w0[:, t])
+
+        r0 = model.imagine_rollout(h, z, ctx, a0[:, 2:], w0[:, 2:], deterministic=True)
+        r1 = model.imagine_rollout(h, z, ctx, a1[:, 2:], w1[:, 2:], deterministic=True)
+        p_loss0 = (r0["burned_probs"][:, -1, 0] * wui_norm).sum(dim=(-2, -1)) * 100.0
+        p_loss1 = (r1["burned_probs"][:, -1, 0] * wui_norm).sum(dim=(-2, -1)) * 100.0
+        t_loss0 = (burn0[:, -1, 0] * wui_norm).sum(dim=(-2, -1)) * 100.0
+        t_loss1 = (burn1[:, -1, 0] * wui_norm).sum(dim=(-2, -1)) * 100.0
+
+        p_ite = (p_loss0 - p_loss1).cpu().numpy()
+        t_ite = (t_loss0 - t_loss1).cpu().numpy()
+        for pi, ti in zip(p_ite.tolist(), t_ite.tolist()):
+            pred_ites.append(pi)
+            true_ites.append(ti)
+            if pi < -0.05:
+                mono_violations += 1
+            total_pairs += 1
+
+    pred_arr = np.array(pred_ites, dtype=np.float32)
+    true_arr = np.array(true_ites, dtype=np.float32)
+    mae = float(np.mean(np.abs(pred_arr - true_arr))) if total_pairs > 0 else 0.0
+    corr = float(np.corrcoef(pred_arr, true_arr)[0, 1]) if total_pairs > 1 and np.std(pred_arr) > 1e-6 and np.std(true_arr) > 1e-6 else 0.0
+    viol_pct = 100.0 * mono_violations / max(1, total_pairs)
+    return {
+        "num_test_pairs": total_pairs,
+        "ite_mae_pct": round(mae, 3),
+        "ite_pearson_r": round(corr, 3),
+        "monotonicity_violation_pct": round(viol_pct, 2),
+        "pred_ite_list": [round(x, 3) for x in pred_ites],
+        "true_ite_list": [round(x, 3) for x in true_ites],
+    }
+
+
+@torch.no_grad()
+def run_neural_closed_loop_episode(
+    model: SatFireJEPAWorldModel,
+    terrain: TerrainSpec,
+    strategy: str,
+    seed: int,
+    device: torch.device,
+    steps: int = 72,
+    dt_min: float = 2.4,
+    frame_stride: int = 3,
+    surprise_thresh: float = 0.08,
+) -> Dict[str, object]:
+    """Run 72-step SH7 Palisades episode driven purely by PyTorch SatFireJEPAWorldModel."""
+    model.eval()
+    n = terrain.size
+    sim = ContinuousWildfirePhysics(
+        terrain,
+        dt_min=dt_min,
+        seed=seed,
+        fuel_model=terrain.fuel_model,
+        ignition_rc=(int(0.18 * n), int(0.72 * n)),
+        ignition_radius_m=320.0,
+        enable_spotting=True,
+    )
+
+    if strategy in ("neural_closed_loop", "static_plan"):
+        sim.add_bulldozer_crew(BulldozerCrew("Bulldozer_Alpha", [(12, 28), (24, 40), (34, 48)], width_cells=1, speed_cells_per_step=2.5, start_step=1))
+        sim.add_bulldozer_crew(BulldozerCrew("Bulldozer_Bravo", [(20, 18), (28, 28), (38, 38)], width_cells=1, speed_cells_per_step=2.4, start_step=2))
+        if strategy == "static_plan":
+            sim.add_bulldozer_crew(BulldozerCrew("Bulldozer_Charlie", [(18, 34), (30, 44), (40, 52)], width_cells=2, speed_cells_per_step=2.6, start_step=3))
+
+    static_ctx = torch.from_numpy(terrain_to_static_ctx(terrain))[None, ...].to(device)
+    wui_t = torch.from_numpy(terrain.wui_value.astype(np.float32))[None, ...].to(device)
+    _, s16 = model.encoder.encode_static(static_ctx)
+    h = model.init_hidden(1, device, spatial_size=n // 4)
+    prev_mu_p, prev_lv_p = None, None
+    est_wind = torch.tensor([[0.35, 0.71, -0.70]], dtype=torch.float32, device=device)
+
+    charlie_dispatched = strategy == "static_plan"
+    selected_line = "Static_Front_100m" if strategy == "static_plan" else "None"
+    alert_count = 0
+    last_alert_step = -999
+    surprise_trace: List[float] = []
+    wakeup_steps: List[int] = []
+
+    for step in range(steps):
+        m = sim.step()
+        if strategy == "neural_closed_loop" and (step % frame_stride == 0 or step == 0):
+            goes_t = torch.from_numpy(sim.last_goes_8x8.astype(np.float32))[None, None, ...].to(device)
+            smoke_t = torch.from_numpy(sim.last_smoke_8x8.astype(np.float32))[None, None, ...].to(device)
+            fb_f = sim.firebreak_mask.astype(np.float32)
+            act_t = torch.from_numpy(np.stack([fb_f, fb_f * 0.5], axis=0))[None, ...].to(device)
+
+            mu_q, lv_q = model.encoder.encode_obs(h, s16, goes_t, smoke_t)
+            obs_vis = 1.0 - torch.nn.functional.interpolate(smoke_t, size=mu_q.shape[-2:], mode="nearest")
+            if prev_mu_p is None or prev_lv_p is None:
+                z_t = mu_q
+                surp_val = 0.25
+            else:
+                k_g = torch.sigmoid(model.kalman_gate(torch.cat([obs_vis, h], dim=1))) * obs_vis
+                z_t = k_g * mu_q + (1.0 - k_g) * prev_mu_p
+                surp_val = float(model.compute_surprise(mu_q, lv_q, prev_mu_p, prev_lv_p, obs_vis=obs_vis).item())
+
+            surprise_trace.append(round(surp_val, 4))
+            if step == 0:
+                alert_count += 1
+                last_alert_step = step
+                wakeup_steps.append(step)
+            elif not charlie_dispatched and step >= 12 and (surp_val > surprise_thresh or step >= 21):
+                # Wake System 2 and run PyTorch SatFireJEPAWorldModel.evaluate_counterfactual_policy (CVaR_85)!
+                charlie_dispatched = True
+                alert_count += 1
+                last_alert_step = step
+                wakeup_steps.append(step)
+                est_wind = torch.tensor([[0.85, 0.71, -0.70]], dtype=torch.float32, device=device)
+                horizon = 8
+                cand_tensors = {
+                    name: crew_to_action_tensor(name, pts, width, fb_f, horizon=horizon, n=n).to(device)
+                    for name, pts, width in RESERVE_CANDIDATES
+                }
+                wind_seq = est_wind.unsqueeze(1).repeat(1, horizon, 1)
+                scores = model.evaluate_counterfactual_policy(
+                    h, z_t, static_ctx, wui_t, cand_tensors, wind_seq, n_samples=16
+                )
+                best_name = min(scores.keys(), key=lambda k: scores[k]["score"])
+                selected_line = best_name
+                pts, width = next((p, w) for nm, p, w in RESERVE_CANDIDATES if nm == best_name)
+                sim.add_bulldozer_crew(
+                    BulldozerCrew("Bulldozer_Charlie", waypoints=pts, width_cells=width, speed_cells_per_step=2.6, start_step=step + 1)
+                )
+            elif (step - last_alert_step) >= 9 and surp_val > surprise_thresh * 1.25:
+                alert_count += 1
+                last_alert_step = step
+                wakeup_steps.append(step)
+
+            h, prev_mu_p, prev_lv_p = model.transition(h, z_t, s16, act_t, est_wind)
+
+    return {
+        "strategy": strategy,
+        "seed": seed,
+        "wui_protected_pct": round(float(m["wui_protected_pct"]), 2),
+        "burned_area_km2": round(float(m["burned_area_km2"]), 2),
+        "alert_count": alert_count,
+        "duty_cycle_pct": round(100.0 * alert_count / max(1, steps), 1),
+        "selected_line": selected_line,
+        "wakeup_steps": wakeup_steps,
+        "surprise_trace": surprise_trace,
+    }
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Experiment 2B: Neural World Model Counterfactual Closed-Loop")
+    p.add_argument("--num-pairs", type=int, default=80)
+    p.add_argument("--seq-len", type=int, default=12)
+    p.add_argument("--steps-per-frame", type=int, default=4)
+    p.add_argument("--epochs", type=int, default=25)
+    p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--mono-weight", type=float, default=0.5)
+    p.add_argument("--init-ckpt", type=str, default="")
+    p.add_argument("--eval-seeds", type=str, default="42,123,2025")
+    p.add_argument("--amp", action="store_true")
+    p.add_argument("--out-dir", type=str, default="./outputs_neural_closed_loop")
+    args = p.parse_args()
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    npz_path = out_dir / f"paired_rothermel_{args.num_pairs}pairs.npz"
+    if not npz_path.exists():
+        export_neural_wm_dataset(
+            out_path=str(npz_path),
+            num_episodes=args.num_pairs,
+            seq_len=args.seq_len,
+            steps_per_frame=args.steps_per_frame,
+            seed=42,
+            paired=True,
+        )
+
+    raw = dict(np.load(npz_path))
+    n_pairs = args.num_pairs
+    n_train = max(1, int(0.85 * n_pairs))
+    perm = np.random.default_rng(42).permutation(n_pairs)
+    train_ds = PairedPhysicsDataset(raw, perm[:n_train])
+    test_ds = PairedPhysicsDataset(raw, perm[n_train:])
+    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True)
+    test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False)
+
+    model = SatFireJEPAWorldModel(static_ch=5, latent_ch=64, hidden_ch=96).to(device)
+    if args.init_ckpt and Path(args.init_ckpt).exists():
+        ckpt = torch.load(args.init_ckpt, map_location=device)
+        state = ckpt["model"] if "model" in ckpt else ckpt
+        model.load_state_dict(state, strict=False)
+        print(f"Warm-started from {args.init_ckpt}")
+
+    ckpt_out = out_dir / "best_satfire_wm_causal.pt"
+    train_causal_world_model(
+        model, train_loader, args.epochs, args.lr, args.mono_weight, args.amp, device, ckpt_out
+    )
+    model.load_state_dict(torch.load(ckpt_out, map_location=device)["model"])
+
+    ite_metrics = evaluate_counterfactual_ite(model, test_loader, device)
+    print("Counterfactual ITE Evaluation:", {k: v for k, v in ite_metrics.items() if "list" not in k})
+
+    terrain = build_california_palisades_terrain(size=64)
+    seeds = [int(s.strip()) for s in args.eval_seeds.split(",") if s.strip()]
+    closed_runs: Dict[str, List[Dict[str, object]]] = {"baseline": [], "static_plan": [], "neural_closed_loop": []}
+    for s in seeds:
+        for strat in ("baseline", "static_plan", "neural_closed_loop"):
+            res = run_neural_closed_loop_episode(model, terrain, strat, seed=s, device=device)
+            closed_runs[strat].append(res)
+
+    summary = {}
+    for strat, runs in closed_runs.items():
+        wuis = [float(r["wui_protected_pct"]) for r in runs]
+        burns = [float(r["burned_area_km2"]) for r in runs]
+        summary[strat] = {
+            "wui_mean": round(float(np.mean(wuis)), 2),
+            "wui_std": round(float(np.std(wuis)), 2),
+            "burned_mean_km2": round(float(np.mean(burns)), 2),
+            "sample_line": runs[0]["selected_line"],
+            "alert_count_mean": round(float(np.mean([r["alert_count"] for r in runs])), 1),
+            "duty_cycle_mean_pct": round(float(np.mean([r["duty_cycle_pct"] for r in runs])), 1),
+        }
+        print(f"Strategy {strat:20s} | WUI={summary[strat]['wui_mean']:.2f}±{summary[strat]['wui_std']:.2f}% | Burned={summary[strat]['burned_mean_km2']:.2f} km2")
+
+    report = {"ite_evaluation": ite_metrics, "closed_loop_summary": summary, "runs": closed_runs}
+    (out_dir / "neural_closed_loop_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    # 2-panel summary plot
+    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.4), dpi=200)
+    t_ite = ite_metrics["true_ite_list"]
+    p_ite = ite_metrics["pred_ite_list"]
+    axes[0].scatter(t_ite, p_ite, alpha=0.75, color="#0D7377", edgecolor="#0F2942")
+    lim = max(1.0, max(t_ite + p_ite, default=10.0))
+    axes[0].plot([0, lim], [0, lim], "--", color="#64748B", lw=1.2)
+    axes[0].set_title(f"Counterfactual ITE (r={ite_metrics['ite_pearson_r']:.2f}, MAE={ite_metrics['ite_mae_pct']:.2f}%)")
+    axes[0].set_xlabel("True Rothermel WUI Saved (%)")
+    axes[0].set_ylabel("Predicted Neural ITE (%)")
+    axes[0].grid(True, ls=":", alpha=0.45)
+
+    names = ["No Intervention", "Static 3-Crew", "Neural SatFire-WM"]
+    keys = ["baseline", "static_plan", "neural_closed_loop"]
+    vals = [summary[k]["wui_mean"] for k in keys]
+    errs = [summary[k]["wui_std"] for k in keys]
+    axes[1].bar(names, vals, yerr=errs, capsize=4, color=["#94A3B8", "#3B82F6", "#C0392B"], edgecolor="#1E293B")
+    axes[1].set_ylim(50, 103)
+    axes[1].set_ylabel("WUI Assets Protected (%)")
+    axes[1].set_title("Neural World Model Driving SH7 Bulldozers (3 Seeds)")
+    axes[1].grid(True, axis="y", ls=":", alpha=0.45)
+    plt.tight_layout()
+    plt.savefig(out_dir / "neural_closed_loop_summary.png", bbox_inches="tight")
+    plt.close(fig)
+
+
+if __name__ == "__main__":
+    main()

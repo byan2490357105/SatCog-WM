@@ -226,6 +226,19 @@ class ObservationOnlyLevelSetWM:
 
         return surprise, sw_pos
 
+    def sync_on_wakeup(self, goes_8x8: np.ndarray, smoke_8x8: np.ndarray) -> None:
+        """Absorb unoccluded GOES hotspots into wm_phi after System-2 wakeup to prevent boundary chatter."""
+        unocc = smoke_8x8 < 0.5
+        innov = goes_8x8 - self.prior_goes_8x8
+        f = self.n // 8
+        for rr_c in range(8):
+            for cc_c in range(8):
+                if unocc[rr_c, cc_c] and innov[rr_c, cc_c] > 0.02:
+                    cr, cc = rr_c * f + f // 2, cc_c * f + f // 2
+                    d_spot = np.hypot((self._rr - cr) * self.dx, (self._cc - cc) * self.dx)
+                    self.wm_phi = np.minimum(self.wm_phi, d_spot - 0.55 * f * self.dx).astype(np.float32)
+        self.prior_goes_8x8 = self._project_phi_to_goes(self.wm_phi, smoke_8x8)
+
     def select_reserve_line(self) -> Tuple[str, List[Tuple[int, int]], int, float]:
         """Counterfactual rollout over candidate reserve lines purely from internal wm_phi."""
         candidates: List[Tuple[str, List[Tuple[int, int]], int]] = [
@@ -311,6 +324,8 @@ def run_strategy(
     charlie_dispatched = strategy == "static_plan"
     frames: List[Dict[str, Any]] = []
     alert_count = 0
+    last_alert_step = -999
+    rearmed = True
     cached_wm = _fast_world_model_forecast(
         wm.wm_phi, terrain, wm.wm_fb_mask, wm.est_wind_mph, wm.est_wr, wm.est_wc, dt_min
     )
@@ -322,6 +337,9 @@ def run_strategy(
         surprise_st, sw_pos = wm.assimilate_goes(sim.last_goes_8x8, sim.last_smoke_8x8)
         if strategy == "closed_loop":
             m["surprise_st"] = round(surprise_st, 2)
+            if surprise_st < 1.25:
+                rearmed = True
+
             if step == 0:
                 pkt = {
                     "packet_type": "SATFIRE_TACTICAL_ALERT_V1",
@@ -338,6 +356,9 @@ def run_strategy(
                     "msg": "GOES hotspot detected. Deploying Alpha & Bravo on ridge; holding Charlie in tactical reserve.",
                 }
                 alert_count += 1
+                last_alert_step = step
+                rearmed = False
+                wm.sync_on_wakeup(sim.last_goes_8x8, sim.last_smoke_8x8)
             elif not charlie_dispatched and surprise_st > 1.35 and (step >= 10 or sw_pos > 0.012):
                 charlie_dispatched = True
                 line_name, pts, width, pred_loss = wm.select_reserve_line()
@@ -368,7 +389,10 @@ def run_strategy(
                     "msg": f"GOES downwind shift detected (wind~{wm.est_wind_mph:.0f} mph); counterfactual rollout selected {line_name} for Bulldozer_Charlie.",
                 }
                 alert_count += 1
-            elif surprise_st > 1.35:
+                last_alert_step = step
+                rearmed = False
+                wm.sync_on_wakeup(sim.last_goes_8x8, sim.last_smoke_8x8)
+            elif (step - last_alert_step) >= 5 and (surprise_st > 1.50 or (rearmed and surprise_st > 1.35)):
                 pkt = {
                     "packet_type": "SATFIRE_TACTICAL_ALERT_V1",
                     "step": step,
@@ -384,6 +408,9 @@ def run_strategy(
                     "msg": f"GOES regime shift tracked (est. wind {wm.est_wind_mph:.0f} mph); updating counterfactual rollout.",
                 }
                 alert_count += 1
+                last_alert_step = step
+                rearmed = False
+                wm.sync_on_wakeup(sim.last_goes_8x8, sim.last_smoke_8x8)
 
         if step % 3 == 0 or step == steps - 1:
             cached_wm = _fast_world_model_forecast(
@@ -429,6 +456,7 @@ def run_strategy(
             "peak_ros_m_min": round(max(f["metrics"]["max_ros_m_min"] for f in frames), 1),
             "peak_byram_kw_m": round(max(f["metrics"]["max_byram_kw_m"] for f in frames), 1),
             "alert_count": alert_count,
+            "duty_cycle_pct": round(100.0 * alert_count / max(1, steps), 1),
             "charlie_dispatched": charlie_dispatched,
         },
         "frames": frames,
