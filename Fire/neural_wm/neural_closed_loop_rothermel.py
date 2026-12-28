@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -24,7 +26,7 @@ if str(PHYSICS_DIR) not in sys.path:
 
 from dataset_bridge import export_neural_wm_dataset, terrain_to_static_ctx
 from export_web_3d_scene import build_palisades_sh7_terrain
-from model import SatFireJEPALoss, SatFireJEPAWorldModel
+from model import OnnxStepWrapper, SatFireJEPALoss, SatFireJEPAWorldModel
 from rothermel_solver import (
     BulldozerCrew,
     ContinuousWildfirePhysics,
@@ -185,11 +187,14 @@ def train_causal_world_model(
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            prev_scale = scaler.get_scale()
             scaler.step(optimizer)
             scaler.update()
+            stepped = scaler.get_scale() >= prev_scale
             ep_loss += float(loss.item())
 
-        scheduler.step()
+        if stepped:
+            scheduler.step()
         avg_l = ep_loss / max(1, len(train_loader))
         if avg_l < best_loss:
             best_loss = avg_l
@@ -197,6 +202,110 @@ def train_causal_world_model(
         if ep == 1 or ep % 5 == 0 or ep == epochs:
             print(f"[CausalTrain] Epoch {ep:02d}/{epochs} | Loss={avg_l:.4f}")
     return best_loss
+
+
+def export_causal_onnx(
+    model: SatFireJEPAWorldModel,
+    out_dir: Path,
+    iters: int = 30,
+) -> Dict[str, object]:
+    """Export trained causal SatFireJEPAWorldModel to FP32/INT8 ONNX and benchmark CPU latency."""
+    try:
+        import onnxruntime as ort
+
+        model_cpu = model.to("cpu").eval()
+        wrapper = OnnxStepWrapper(model_cpu).eval()
+        h_prev = torch.zeros(1, 96, 16, 16)
+        mu_p = torch.zeros(1, 64, 16, 16)
+        lv_p = torch.zeros(1, 64, 16, 16)
+        static_ctx = torch.randn(1, 5, 64, 64)
+        goes_obs = torch.rand(1, 1, 8, 8)
+        smoke_mask = torch.zeros(1, 1, 8, 8)
+        action_eff = torch.zeros(1, 2, 64, 64)
+        wind_vec = torch.tensor([[0.85, 0.71, -0.70]], dtype=torch.float32)
+        has_prior = torch.tensor([1.0], dtype=torch.float32)
+
+        fp32_path = out_dir / "satfire_wm_causal_fp32.onnx"
+        export_kwargs: Dict[str, object] = {
+            "input_names": [
+                "h_prev",
+                "mu_prior_prev",
+                "logvar_prior_prev",
+                "static_ctx",
+                "goes_obs",
+                "smoke_mask",
+                "action_eff",
+                "wind_vec",
+                "has_prior",
+            ],
+            "output_names": [
+                "h_next",
+                "mu_prior_next",
+                "logvar_prior_next",
+                "active_prob",
+                "burned_prob",
+                "goes_pred",
+                "surprise",
+            ],
+            "opset_version": 17,
+        }
+        if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+            export_kwargs["dynamo"] = False
+
+        torch.onnx.export(
+            wrapper,
+            (h_prev, mu_p, lv_p, static_ctx, goes_obs, smoke_mask, action_eff, wind_vec, has_prior),
+            str(fp32_path),
+            **export_kwargs,
+        )
+        fp32_mb = round(fp32_path.stat().st_size / (1024.0 * 1024.0), 3)
+        print(f"Exported Causal FP32 ONNX: {fp32_path} ({fp32_mb:.2f} MB)")
+
+        int8_path = out_dir / "satfire_wm_causal_int8.onnx"
+        int8_mb = 0.0
+        bench_path = fp32_path
+        try:
+            from onnxruntime.quantization import QuantType, quantize_dynamic
+
+            quantize_dynamic(str(fp32_path), str(int8_path), weight_type=QuantType.QUInt8)
+            int8_mb = round(int8_path.stat().st_size / (1024.0 * 1024.0), 3)
+            bench_path = int8_path
+            print(f"Quantized Causal INT8 ONNX: {int8_path} ({int8_mb:.2f} MB)")
+        except Exception as q_exc:
+            print(f"Causal INT8 quantization skipped ({q_exc}); benchmarking FP32 ONNX.")
+
+        sess = ort.InferenceSession(str(bench_path), providers=["CPUExecutionProvider"])
+        feed = {
+            "h_prev": h_prev.numpy(),
+            "mu_prior_prev": mu_p.numpy(),
+            "logvar_prior_prev": lv_p.numpy(),
+            "static_ctx": static_ctx.numpy(),
+            "goes_obs": goes_obs.numpy(),
+            "smoke_mask": smoke_mask.numpy(),
+            "action_eff": action_eff.numpy(),
+            "wind_vec": wind_vec.numpy(),
+            "has_prior": has_prior.numpy(),
+        }
+        for _ in range(5):
+            sess.run(None, feed)
+        t0 = time.perf_counter()
+        for _ in range(max(1, iters)):
+            sess.run(None, feed)
+        avg_ms = (time.perf_counter() - t0) * 1000.0 / max(1, iters)
+        fps = 1000.0 / max(1e-6, avg_ms)
+        print(f"Causal ONNX CPU Latency: {avg_ms:.2f} ms/frame ({fps:.1f} FPS)")
+        return {
+            "status": "ok",
+            "fp32_path": str(fp32_path),
+            "fp32_mb": fp32_mb,
+            "int8_path": str(int8_path) if int8_mb > 0 else "",
+            "int8_mb": int8_mb,
+            "cpu_latency_ms": round(avg_ms, 2),
+            "cpu_fps": round(fps, 1),
+        }
+    except Exception as exc:
+        print(f"Causal ONNX export skipped ({exc}).")
+        return {"status": "skipped", "error": str(exc)}
 
 
 @torch.no_grad()
@@ -455,7 +564,14 @@ def main() -> None:
         }
         print(f"Strategy {strat:20s} | WUI={summary[strat]['wui_mean']:.2f}±{summary[strat]['wui_std']:.2f}% | Burned={summary[strat]['burned_mean_km2']:.2f} km2")
 
-    report = {"ite_evaluation": ite_metrics, "closed_loop_summary": summary, "runs": closed_runs}
+    onnx_info = export_causal_onnx(model, out_dir, iters=30)
+
+    report = {
+        "ite_evaluation": ite_metrics,
+        "closed_loop_summary": summary,
+        "onnx_export": onnx_info,
+        "runs": closed_runs,
+    }
     (out_dir / "neural_closed_loop_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     # 2-panel summary plot

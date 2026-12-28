@@ -988,7 +988,8 @@ async function init() {
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
   STATE.data = await resp.json();
   timeSlider.max = String(STATE.data.meta.steps - 1);
-  document.getElementById("physicsMeta").textContent = `${STATE.data.meta.fuel_model_code} · ${STATE.data.meta.physics_summary}`;
+  const engTag = STATE.data.meta.deployed_engine ? ` · ${STATE.data.meta.deployed_engine}` : "";
+  document.getElementById("physicsMeta").textContent = `${STATE.data.meta.fuel_model_code}${engTag} · ${STATE.data.meta.physics_summary}`;
   populatePhysicsModal(STATE.data);
   buildWorldMeshes(STATE.data);
   applyFrame(getCurrentFrame(), 0);

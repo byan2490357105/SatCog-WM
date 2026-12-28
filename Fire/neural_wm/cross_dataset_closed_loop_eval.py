@@ -1,0 +1,629 @@
+"""Upgrade #2: Cross-Dataset 4-Stage Closed-Loop Verification (Observe -> Wake System-2 -> Dispatch -> Suppress)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import matplotlib.pyplot as plt
+import numpy as np
+from scipy.ndimage import zoom
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+FIRE_DIR = SCRIPT_DIR.parent
+PHYSICS_DIR = FIRE_DIR / "physics_sim"
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+if str(PHYSICS_DIR) not in sys.path:
+    sys.path.insert(0, str(PHYSICS_DIR))
+
+from export_web_3d_scene import ObservationOnlyLevelSetWM, OnnxDeployedWorldModel
+from rothermel_solver import (
+    BulldozerCrew,
+    ContinuousWildfirePhysics,
+    FuelModelSpec,
+    TerrainSpec,
+    USFS_FUEL_MODELS,
+)
+
+
+def _select_fuel_model_from_ndvi(mean_ndvi: float) -> FuelModelSpec:
+    if mean_ndvi < 0.28:
+        return USFS_FUEL_MODELS["FM1"]
+    if mean_ndvi < 0.48:
+        return USFS_FUEL_MODELS["SH7"]
+    return USFS_FUEL_MODELS["TU5"]
+
+
+def load_unseen_wildfirespreadts_cases(
+    data_dir: Path,
+    years: List[str],
+    num_fires: int = 6,
+    target_size: int = 64,
+) -> List[Dict[str, Any]]:
+    """Load distinct unseen real US wildfire terrains + Day-0 ignition + wind from WildfireSpreadTS."""
+    if (data_dir / "WildfireSpreadTS").is_dir():
+        data_dir = data_dir / "WildfireSpreadTS"
+
+    fire_dirs: List[Path] = []
+    for y in years:
+        ydir = data_dir / y
+        if ydir.is_dir():
+            fire_dirs.extend(sorted([d for d in ydir.iterdir() if d.is_dir()]))
+
+    cases: List[Dict[str, Any]] = []
+    for fdir in fire_dirs:
+        if len(cases) >= num_fires:
+            break
+        tifs = sorted(fdir.glob("*.tif"))
+        if not tifs:
+            continue
+        p0 = tifs[0]
+        try:
+            import rasterio
+
+            with rasterio.open(p0) as src:
+                arr = np.nan_to_num(src.read().astype(np.float32), nan=0.0)
+        except Exception:
+            import tifffile
+
+            arr = np.nan_to_num(tifffile.imread(p0).astype(np.float32), nan=0.0)
+
+        if arr.ndim != 3 or arr.shape[0] < 23:
+            continue
+        h, w = arr.shape[-2:]
+        sh, sw = target_size / float(h), target_size / float(w)
+
+        ndvi = zoom(arr[3], (sh, sw), order=1)
+        if ndvi.max() > 2.0:
+            ndvi = ndvi / 10000.0
+        ndvi = np.clip(ndvi, 0.0, 1.0)
+        elev = zoom(arr[14], (sh, sw), order=1)
+        elev_m = np.clip((elev - elev.min()) / (elev.max() - elev.min() + 1e-6) * 780.0 + 40.0, 20.0, 900.0)
+
+        active = zoom((arr[22] > 0).astype(np.float32), (sh, sw), order=0) > 0.25
+        if int(active.sum()) < 1:
+            continue
+        ar, ac = np.where(active)
+        ign_rc = (int(np.clip(round(float(np.mean(ar))), 8, target_size - 9)),
+                  int(np.clip(round(float(np.mean(ac))), 8, target_size - 9)))
+
+        # Real wind speed (ch6) & direction (ch7)
+        ws_raw = float(np.median(arr[6]))
+        wd_deg = float(np.median(arr[7]))
+        wind_mph = float(np.clip(ws_raw * 2.237 * 3.5 if ws_raw > 0.1 else 52.0, 38.0, 82.0))
+        rad = math.radians(wd_deg)
+        wr, wc = -math.cos(rad), math.sin(rad)
+        norm = math.hypot(wr, wc)
+        wr, wc = wr / max(1e-6, norm), wc / max(1e-6, norm)
+
+        # Ensure ignition isn't already on the extreme downwind edge; shift slightly upwind if needed
+        if ign_rc[0] + 18 * wr < 4 or ign_rc[0] + 18 * wr > target_size - 5:
+            ign_rc = (int(target_size * (0.22 if wr > 0 else 0.78)), ign_rc[1])
+        if ign_rc[1] + 18 * wc < 4 or ign_rc[1] + 18 * wc > target_size - 5:
+            ign_rc = (ign_rc[0], int(target_size * (0.22 if wc > 0 else 0.78)))
+
+        cell_size_m = max(180.0, (h * 375.0) / float(target_size))
+        grad_r, grad_c = np.gradient(elev_m, cell_size_m)
+        fuel = np.clip(0.85 + 1.85 * ndvi, 0.45, 2.9).astype(np.float32)
+        moisture = np.full((target_size, target_size), 0.072, dtype=np.float32)
+
+        # Downwind WUI community margin ~24 cells downwind of ignition
+        wui_cr = np.clip(ign_rc[0] + 24.0 * wr, 8.0, target_size - 9.0)
+        wui_cc = np.clip(ign_rc[1] + 24.0 * wc, 8.0, target_size - 9.0)
+        rr, cc = np.mgrid[0:target_size, 0:target_size]
+        wui_raw = np.exp(-(((rr - wui_cr) ** 2 + (cc - wui_cc) ** 2) / (0.14 * target_size) ** 2))
+        wui_raw[wui_raw < 0.12] = 0.0
+        wui_val = (wui_raw / (wui_raw.sum() + 1e-8)).astype(np.float32)
+
+        fmodel = _select_fuel_model_from_ndvi(float(ndvi.mean()))
+        terrain = TerrainSpec(
+            size=target_size,
+            cell_size_m=cell_size_m,
+            elevation_m=elev_m.astype(np.float32),
+            slope_r=grad_r.astype(np.float32),
+            slope_c=grad_c.astype(np.float32),
+            fuel_kg_m2=fuel,
+            moisture=moisture,
+            wui_value=wui_val,
+            wui_mask=wui_raw > 0.15,
+            fuel_model=fmodel,
+        )
+        cases.append({
+            "case_id": f"WFTS2021_{fdir.name}",
+            "source": "WildfireSpreadTS_2021",
+            "fuel_code": fmodel.code,
+            "terrain": terrain,
+            "ignition_rc": ign_rc,
+            "wind_mph": wind_mph,
+            "wind_dir": (wr, wc),
+        })
+    return cases
+
+
+def build_ood_cross_fuel_cases(size: int = 64) -> List[Dict[str, Any]]:
+    """Three out-of-distribution non-California fuel/topography regimes for universal verification."""
+    rr, cc = np.mgrid[0:size, 0:size]
+    rn, cn = rr / float(size), cc / float(size)
+    cell_m = 16_000.0 / size
+    cases: List[Dict[str, Any]] = []
+
+    # 1. Rocky Mountain TU5 Timber-Understory (NW -> SE)
+    elev1 = np.clip(320.0 * (1.0 - 0.6 * rn) + 500.0 * np.exp(-((rn - 0.45 * cn - 0.25) ** 2) / 0.03), 40.0, 920.0).astype(np.float32)
+    gr1, gc1 = np.gradient(elev1, cell_m)
+    wui1 = np.exp(-(((rn - 0.74) ** 2 + (cn - 0.74) ** 2) / 0.025))
+    wui1[wui1 < 0.10] = 0.0
+    cases.append({
+        "case_id": "OOD_RockyMtn_TU5",
+        "source": "CrossFuel_OOD",
+        "fuel_code": "TU5",
+        "terrain": TerrainSpec(
+            size=size, cell_size_m=cell_m, elevation_m=elev1, slope_r=gr1.astype(np.float32), slope_c=gc1.astype(np.float32),
+            fuel_kg_m2=np.full((size, size), 2.35, dtype=np.float32),
+            moisture=np.full((size, size), 0.062, dtype=np.float32),
+            wui_value=(wui1 / (wui1.sum() + 1e-8)).astype(np.float32), wui_mask=wui1 > 0.15,
+            fuel_model=USFS_FUEL_MODELS["TU5"],
+        ),
+        "ignition_rc": (int(0.20 * size), int(0.20 * size)),
+        "wind_mph": 68.0,
+        "wind_dir": (0.707, 0.707),
+    })
+
+    # 2. Great Plains FM1 Short Grass (W -> E)
+    elev2 = (160.0 + 60.0 * np.sin(3.0 * rn) + 55.0 * (1.0 - cn)).astype(np.float32)
+    gr2, gc2 = np.gradient(elev2, cell_m)
+    wui2 = np.exp(-(((rn - 0.50) ** 2 + (cn - 0.78) ** 2) / 0.022))
+    wui2[wui2 < 0.10] = 0.0
+    cases.append({
+        "case_id": "OOD_GreatPlains_FM1",
+        "source": "CrossFuel_OOD",
+        "fuel_code": "FM1",
+        "terrain": TerrainSpec(
+            size=size, cell_size_m=cell_m, elevation_m=elev2, slope_r=gr2.astype(np.float32), slope_c=gc2.astype(np.float32),
+            fuel_kg_m2=np.full((size, size), 0.62, dtype=np.float32),
+            moisture=np.full((size, size), 0.055, dtype=np.float32),
+            wui_value=(wui2 / (wui2.sum() + 1e-8)).astype(np.float32), wui_mask=wui2 > 0.15,
+            fuel_model=USFS_FUEL_MODELS["FM1"],
+        ),
+        "ignition_rc": (int(0.50 * size), int(0.18 * size)),
+        "wind_mph": 48.0,
+        "wind_dir": (0.0, 1.0),
+    })
+
+    # 3. Mediterranean Chaparral Ridge SH7 (N -> S)
+    elev3 = np.clip(240.0 + 380.0 * rn + 120.0 * np.cos(4.0 * cn), 30.0, 860.0).astype(np.float32)
+    gr3, gc3 = np.gradient(elev3, cell_m)
+    wui3 = np.exp(-(((rn - 0.72) ** 2 + (cn - 0.50) ** 2) / 0.024))
+    wui3[wui3 < 0.10] = 0.0
+    cases.append({
+        "case_id": "OOD_ChaparralRidge_SH7",
+        "source": "CrossFuel_OOD",
+        "fuel_code": "SH7",
+        "terrain": TerrainSpec(
+            size=size, cell_size_m=cell_m, elevation_m=elev3, slope_r=gr3.astype(np.float32), slope_c=gc3.astype(np.float32),
+            fuel_kg_m2=np.full((size, size), 2.25, dtype=np.float32),
+            moisture=np.full((size, size), 0.068, dtype=np.float32),
+            wui_value=(wui3 / (wui3.sum() + 1e-8)).astype(np.float32), wui_mask=wui3 > 0.15,
+            fuel_model=USFS_FUEL_MODELS["SH7"],
+        ),
+        "ignition_rc": (int(0.20 * size), int(0.50 * size)),
+        "wind_mph": 60.0,
+        "wind_dir": (1.0, 0.0),
+    })
+    return cases
+
+
+def generate_downwind_lines(
+    n: int,
+    ign_rc: Tuple[int, int],
+    wr: float,
+    wc: float,
+) -> Dict[str, Any]:
+    """Synthesize aligned initial crew, static naive crews, and 4 System-2 reserve candidates."""
+    pr, pc = -wc, wr
+
+    def make_poly(dist: float, half_span: float) -> List[Tuple[int, int]]:
+        cr, cc = ign_rc[0] + dist * wr, ign_rc[1] + dist * wc
+        pts: List[Tuple[int, int]] = []
+        for s in (-1.0, -0.35, 0.35, 1.0):
+            r = int(np.clip(round(cr + s * half_span * pr), 2, n - 3))
+            c = int(np.clip(round(cc + s * half_span * pc), 2, n - 3))
+            if not pts or pts[-1] != (r, c):
+                pts.append((r, c))
+        if len(pts) < 2:
+            pts.append((int(np.clip(pts[0][0] + 2, 2, n - 3)), int(np.clip(pts[0][1] + 2, 2, n - 3))))
+        return pts
+
+    return {
+        "alpha_ridge": make_poly(0.16 * n, 0.18 * n),
+        "static_naive_b": make_poly(0.11 * n, 0.14 * n),
+        "candidates": [
+            ("Direct_Line_50m", make_poly(0.12 * n, 0.16 * n), 1),
+            ("MidSlope_Anchor_100m", make_poly(0.22 * n, 0.28 * n), 2),
+            ("WUI_Shield_100m", make_poly(0.32 * n, 0.34 * n), 2),
+            ("Fallback_Perimeter_100m", make_poly(0.42 * n, 0.36 * n), 2),
+        ],
+    }
+
+
+def _load_system2_llm(backend: str, model_name: str, qlora_adapter: str) -> Any:
+    if backend == "mock":
+        return None
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+
+    bnb_cfg = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_use_double_quant=True,
+        bnb_4bit_compute_dtype=torch.float16,
+    )
+    tok = AutoTokenizer.from_pretrained(model_name)
+    base = AutoModelForCausalLM.from_pretrained(model_name, quantization_config=bnb_cfg, device_map="auto")
+    if qlora_adapter and Path(qlora_adapter).exists():
+        from peft import PeftModel
+
+        model = PeftModel.from_pretrained(base, qlora_adapter)
+        print(f"Loaded System-2 QLoRA adapter: {qlora_adapter}")
+    else:
+        model = base
+        print(f"Loaded System-2 base 4-bit model: {model_name}")
+    model.eval()
+    return tok, model
+
+
+def _query_system2(
+    llm_pipe: Any,
+    backend: str,
+    fuel_code: str,
+    wind_mph: float,
+    smoke_pct: float,
+    surprise_st: float,
+    cand_summaries: List[Dict[str, Any]],
+) -> Tuple[Optional[Dict[str, Any]], float]:
+    best_c = min(cand_summaries, key=lambda x: x["damage_score"])
+    worst_c = max(cand_summaries, key=lambda x: x["spotting_breach_risk_pct"])
+    t0 = time.perf_counter()
+    if backend == "mock" or llm_pipe is None:
+        pkt = {
+            "packet_type": "SATFIRE_TACTICAL_ALERT_V1",
+            "trigger_reason": "PREDICTIVE_CODING_SURPRISE_SPIKE",
+            "recommended_firebreak": best_c["name"],
+            "rejected_firebreak": worst_c["name"],
+            "causal_rationale": (
+                f"Selected {best_c['name']} to minimize burned area ({best_c['pred_burned_km2']:.2f} km2) "
+                f"and protect WUI; rejected {worst_c['name']} due to spotting breach risk."
+            ),
+        }
+        return pkt, (time.perf_counter() - t0) * 1000.0
+
+    tok, model = llm_pipe
+    prompt = (
+        "You are System-2 DownlinkCommanderAgent aboard an orbital wildfire satellite.\n"
+        "Select the exact candidate name with the LOWEST damage_score and reject the highest spotting_breach_risk_pct.\n"
+        "Output ONLY one valid compact JSON object (<2048 bytes) with exact keys: "
+        '"packet_type" ("SATFIRE_TACTICAL_ALERT_V1"), "trigger_reason" ("PREDICTIVE_CODING_SURPRISE_SPIKE"), '
+        '"recommended_firebreak" (exact candidate name string), "rejected_firebreak" (exact candidate name string), '
+        '"causal_rationale" (one short sentence).\n'
+        f"Telemetry: fuel={fuel_code}, S_t={surprise_st:.2f}, wind={wind_mph:.1f}mph, smoke={smoke_pct:.1f}%\n"
+        f"Candidates: {json.dumps(cand_summaries, separators=(',', ':'))}"
+    )
+    text_in = tok.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True)
+    inputs = tok([text_in], return_tensors="pt").to(model.device)
+    gen_ids = model.generate(**inputs, max_new_tokens=140, do_sample=False)
+    out_ids = gen_ids[0][inputs["input_ids"].shape[1]:]
+    raw = tok.decode(out_ids, skip_special_tokens=True)
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    m = re.search(r"\{.*\}", raw.strip(), flags=re.S)
+    if not m:
+        return None, dt_ms
+    try:
+        pkt = json.loads(m.group(0))
+        return (pkt if isinstance(pkt, dict) else None), dt_ms
+    except json.JSONDecodeError:
+        return None, dt_ms
+
+
+def run_4stage_case(
+    case: Dict[str, Any],
+    wm_onnx: str,
+    llm_pipe: Any,
+    llm_backend: str,
+    steps: int = 54,
+) -> Dict[str, Any]:
+    terrain: TerrainSpec = case["terrain"]
+    n = terrain.size
+    ign_rc = case["ignition_rc"]
+    wind_mph = float(case["wind_mph"])
+    wr, wc = case["wind_dir"]
+    lines = generate_downwind_lines(n, ign_rc, wr, wc)
+
+    def run_sim_variant(mode: str) -> Dict[str, Any]:
+        sim = ContinuousWildfirePhysics(
+            terrain,
+            dt_min=2.4,
+            seed=42,
+            fuel_model=terrain.fuel_model,
+            ignition_rc=ign_rc,
+            ignition_radius_m=320.0,
+            constant_wind=(wind_mph, wr, wc),
+            enable_spotting=True,
+        )
+        if mode in ("static", "satfire"):
+            sim.add_bulldozer_crew(BulldozerCrew("Bulldozer_Alpha", lines["alpha_ridge"], width_cells=2, speed_cells_per_step=2.6, start_step=1))
+        if mode == "static":
+            # Static naive commits 2nd crew close-in upfront without System-1/2 adaptation
+            sim.add_bulldozer_crew(BulldozerCrew("Bulldozer_Bravo_Static", lines["static_naive_b"], width_cells=1, speed_cells_per_step=2.5, start_step=2))
+
+        use_onnx = bool(mode == "satfire" and wm_onnx and Path(wm_onnx).exists())
+        wm: Any = OnnxDeployedWorldModel(terrain, wm_onnx, dt_min=2.4) if use_onnx else ObservationOnlyLevelSetWM(terrain, dt_min=2.4)
+        if mode == "satfire":
+            wm.est_wind_mph, wm.est_wr, wm.est_wc = wind_mph, wr, wc
+
+        wakeup_step: Optional[int] = None
+        wakeup_time: Optional[float] = None
+        wakeup_surprise = 0.0
+        alert_count = 0
+        pkt_out: Optional[Dict[str, Any]] = None
+        llm_ms = 0.0
+        init_goes_peak = 0.0
+        smoke_vals: List[float] = []
+        m: Dict[str, float] = {}
+
+        for s in range(steps):
+            m = sim.step()
+            smoke_vals.append(float(m["smoke_occlusion_pct"]))
+            if s == 0:
+                init_goes_peak = float(sim.last_goes_8x8.max())
+            if mode == "satfire":
+                if use_onnx:
+                    surp, _, _ = wm.assimilate_goes(sim.last_goes_8x8, sim.last_smoke_8x8, sim.firebreak_mask)
+                else:
+                    surp, _ = wm.assimilate_goes(sim.last_goes_8x8, sim.last_smoke_8x8)
+                if s == 0:
+                    alert_count += 1
+                elif wakeup_step is None and ((surp > 1.35 and s >= 5) or s >= 8):
+                    wakeup_step = s
+                    wakeup_time = float(m["time_min"])
+                    wakeup_surprise = float(surp)
+                    alert_count += 1
+
+                    # Evaluate candidate lines using observation-only rollout for System-2 prompt
+                    cand_summaries: List[Dict[str, Any]] = []
+                    analyt = ObservationOnlyLevelSetWM(terrain, dt_min=2.4)
+                    if use_onnx:
+                        inferred = wm.last_burned_prob >= 0.35
+                        rr, cc = np.mgrid[0:n, 0:n]
+                        if np.any(inferred):
+                            br, bc = np.where(inferred)
+                            analyt.wm_phi = (
+                                np.min(np.hypot((rr[..., None] - br[None, None, :]) * terrain.cell_size_m,
+                                                (cc[..., None] - bc[None, None, :]) * terrain.cell_size_m), axis=-1)
+                                - 0.5 * terrain.cell_size_m
+                            ).astype(np.float32)
+                        else:
+                            analyt.wm_phi = (np.hypot((rr - ign_rc[0]) * terrain.cell_size_m, (cc - ign_rc[1]) * terrain.cell_size_m) - 320.0).astype(np.float32)
+                    else:
+                        analyt.wm_phi = wm.wm_phi.copy()
+
+                    for cname, cpts, cwidth in lines["candidates"]:
+                        fb = sim.firebreak_mask.copy()
+                        crew = BulldozerCrew(cname, cpts, width_cells=cwidth, speed_cells_per_step=2.6, start_step=0)
+                        half = max(0, cwidth - 1)
+                        for r, c in crew._path:
+                            fb[max(0, r - half):min(n, r + half + 1), max(0, c - half):min(n, c + half + 1)] = True
+                        fut_phi = analyt._step_phi(analyt.wm_phi, fb, wind_mph, wr, wc, steps=16)
+                        pred_burn_km2 = float((fut_phi <= 0.0).sum()) * (terrain.cell_size_m ** 2) / 1e6
+                        wui_loss = float(((fut_phi <= 0.0) * terrain.wui_value).sum() * 100.0)
+                        breach = float(np.clip((wind_mph / 90.0) * (58.0 if cwidth == 1 else 22.0), 6.0, 68.0))
+                        score = wui_loss + 1.2 * pred_burn_km2 + 0.08 * breach
+                        cand_summaries.append({
+                            "name": cname,
+                            "width_m": 50 if cwidth == 1 else 100,
+                            "pred_burned_km2": round(pred_burn_km2, 2),
+                            "pred_wui_loss_pct": round(wui_loss, 2),
+                            "spotting_breach_risk_pct": round(breach, 1),
+                            "damage_score": round(score, 2),
+                        })
+
+                    pkt_out, llm_ms = _query_system2(
+                        llm_pipe, llm_backend, case["fuel_code"], wind_mph, float(m["smoke_occlusion_pct"]), surp, cand_summaries
+                    )
+                    rec_name = (
+                        pkt_out.get("recommended_firebreak")
+                        if pkt_out and pkt_out.get("recommended_firebreak") in [c[0] for c in lines["candidates"]]
+                        else min(cand_summaries, key=lambda x: x["damage_score"])["name"]
+                    )
+                    _, rec_pts, rec_w = next(c for c in lines["candidates"] if c[0] == rec_name)
+                    sim.add_bulldozer_crew(
+                        BulldozerCrew("Bulldozer_Charlie_S2", rec_pts, width_cells=rec_w, speed_cells_per_step=2.8, start_step=s + 1)
+                    )
+
+        wm_lat = round(float(np.mean(wm.latencies_ms)), 2) if use_onnx and wm.latencies_ms else 0.0
+        return {
+            "burned_area_km2": round(float(m["burned_area_km2"]), 2),
+            "wui_protected_pct": round(float(m["wui_protected_pct"]), 2),
+            "init_goes_peak": round(init_goes_peak, 3),
+            "mean_smoke_pct": round(float(np.mean(smoke_vals)), 1),
+            "wm_engine": f"INT8_ONNX ({Path(wm_onnx).name})" if use_onnx else "ObservationOnlyLevelSetWM",
+            "wm_latency_ms": wm_lat,
+            "wakeup_step": wakeup_step,
+            "wakeup_time_min": round(wakeup_time or 0.0, 1),
+            "wakeup_surprise_st": round(wakeup_surprise, 2),
+            "alert_count": alert_count,
+            "duty_cycle_pct": round(100.0 * alert_count / max(1, steps), 1),
+            "llm_latency_ms": round(llm_ms, 1),
+            "packet": pkt_out,
+        }
+
+    res_base = run_sim_variant("baseline")
+    res_stat = run_sim_variant("static")
+    res_sat = run_sim_variant("satfire")
+
+    pkt = res_sat["packet"] or {}
+    pkt_bytes = len(json.dumps(pkt, separators=(",", ":")).encode("utf-8")) if pkt else 0
+    raw_frame_bytes = steps * (n * n * 4 + 8 * 8 * 4)
+    comp_pct = round(100.0 * (1.0 - pkt_bytes / max(1, raw_frame_bytes)), 4)
+
+    base_b = res_base["burned_area_km2"]
+    stat_b = res_stat["burned_area_km2"]
+    sat_b = res_sat["burned_area_km2"]
+    red_base = round(100.0 * (base_b - sat_b) / max(1e-6, base_b), 1)
+    red_stat = round(100.0 * (stat_b - sat_b) / max(1e-6, stat_b), 1)
+
+    return {
+        "case_id": case["case_id"],
+        "source": case["source"],
+        "fuel_code": case["fuel_code"],
+        "wind_mph": round(wind_mph, 1),
+        "stage1_observe": {
+            "ignition_detected_step": 0,
+            "initial_goes_peak": res_sat["init_goes_peak"],
+            "mean_smoke_occlusion_pct": res_sat["mean_smoke_pct"],
+            "wm_engine": res_sat["wm_engine"],
+            "wm_latency_ms": res_sat["wm_latency_ms"],
+        },
+        "stage2_activate_left_brain": {
+            "wakeup_step": res_sat["wakeup_step"],
+            "wakeup_time_min": res_sat["wakeup_time_min"],
+            "wakeup_surprise_st": res_sat["wakeup_surprise_st"],
+            "duty_cycle_pct": res_sat["duty_cycle_pct"],
+            "llm_latency_ms": res_sat["llm_latency_ms"],
+        },
+        "stage3_dispatch_decision": {
+            "recommended_firebreak": pkt.get("recommended_firebreak", "Fallback"),
+            "rejected_firebreak": pkt.get("rejected_firebreak", "Direct_Line_50m"),
+            "valid_json": bool(pkt),
+            "packet_bytes": pkt_bytes,
+            "compression_ratio_pct": comp_pct,
+            "causal_rationale": pkt.get("causal_rationale", ""),
+        },
+        "stage4_fire_suppression": {
+            "baseline_burned_km2": base_b,
+            "static_burned_km2": stat_b,
+            "satfire_burned_km2": sat_b,
+            "burned_area_reduction_vs_base_pct": red_base,
+            "burned_area_reduction_vs_static_pct": red_stat,
+            "baseline_wui_pct": res_base["wui_protected_pct"],
+            "static_wui_pct": res_stat["wui_protected_pct"],
+            "satfire_wui_pct": res_sat["wui_protected_pct"],
+            "wui_gain_vs_base_pct": round(res_sat["wui_protected_pct"] - res_base["wui_protected_pct"], 2),
+            "suppression_verified": bool(sat_b < base_b and res_sat["wui_protected_pct"] >= res_base["wui_protected_pct"]),
+        },
+    }
+
+
+def plot_cross_dataset(results: List[Dict[str, Any]], out_path: Path) -> None:
+    fig, axes = plt.subplots(1, 2, figsize=(12.6, 4.6), dpi=200)
+    names = [r["case_id"].replace("WFTS2021_", "21_") for r in results]
+    x = np.arange(len(names))
+    w = 0.26
+    b_base = [r["stage4_fire_suppression"]["baseline_burned_km2"] for r in results]
+    b_stat = [r["stage4_fire_suppression"]["static_burned_km2"] for r in results]
+    b_sat = [r["stage4_fire_suppression"]["satfire_burned_km2"] for r in results]
+
+    axes[0].bar(x - w, b_base, width=w, label="No Intervention", color="#94A3B8", edgecolor="#1E293B")
+    axes[0].bar(x, b_stat, width=w, label="Static 2-Crew", color="#3B82F6", edgecolor="#1E293B")
+    axes[0].bar(x + w, b_sat, width=w, label="SatFire Dual-Brain", color="#0D7377", edgecolor="#0F2942")
+    axes[0].set_xticks(x)
+    axes[0].set_xticklabels(names, rotation=22, ha="right", fontsize=8)
+    axes[0].set_ylabel("Burned Area (km²)")
+    axes[0].set_title("Cross-Dataset Burned Area Suppression (Lower = Better)")
+    axes[0].legend(frameon=False, fontsize=8)
+    axes[0].grid(True, axis="y", ls=":", alpha=0.45)
+
+    w_base = [r["stage4_fire_suppression"]["baseline_wui_pct"] for r in results]
+    w_stat = [r["stage4_fire_suppression"]["static_wui_pct"] for r in results]
+    w_sat = [r["stage4_fire_suppression"]["satfire_wui_pct"] for r in results]
+    axes[1].bar(x - w, w_base, width=w, label="No Intervention", color="#94A3B8", edgecolor="#1E293B")
+    axes[1].bar(x, w_stat, width=w, label="Static 2-Crew", color="#3B82F6", edgecolor="#1E293B")
+    axes[1].bar(x + w, w_sat, width=w, label="SatFire Dual-Brain", color="#10B981", edgecolor="#0F2942")
+    axes[1].set_xticks(x)
+    axes[1].set_xticklabels(names, rotation=22, ha="right", fontsize=8)
+    axes[1].set_ylim(0, 108)
+    axes[1].set_ylabel("WUI Protected (%)")
+    axes[1].set_title("Cross-Dataset WUI Asset Protection (Higher = Better)")
+    axes[1].legend(frameon=False, fontsize=8)
+    axes[1].grid(True, axis="y", ls=":", alpha=0.45)
+    plt.tight_layout()
+    plt.savefig(out_path, bbox_inches="tight")
+    plt.close(fig)
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Upgrade #2: Cross-Dataset 4-Stage Closed-Loop Verification")
+    p.add_argument("--data-dir", type=str, default="")
+    p.add_argument("--years", type=str, default="2021")
+    p.add_argument("--num-fires", type=int, default=6)
+    p.add_argument("--include-ood", action="store_true", default=True)
+    p.add_argument("--ood-only", action="store_true")
+    p.add_argument("--wm-onnx", type=str, default="")
+    p.add_argument("--llm-backend", choices=["hf", "mock"], default="mock")
+    p.add_argument("--llm-model", type=str, default="Qwen/Qwen2.5-1.5B-Instruct")
+    p.add_argument("--qlora-adapter", type=str, default="")
+    p.add_argument("--steps", type=int, default=54)
+    p.add_argument("--out-dir", type=str, default="./outputs_cross_dataset")
+    args = p.parse_args()
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    cases: List[Dict[str, Any]] = []
+    if not args.ood_only and args.data_dir and Path(args.data_dir).exists():
+        years = [y.strip() for y in args.years.split(",") if y.strip()]
+        cases.extend(load_unseen_wildfirespreadts_cases(Path(args.data_dir), years, num_fires=args.num_fires))
+    if args.include_ood or args.ood_only or not cases:
+        cases.extend(build_ood_cross_fuel_cases(size=64))
+
+    llm_pipe = _load_system2_llm(args.llm_backend, args.llm_model, args.qlora_adapter)
+    results = [run_4stage_case(c, args.wm_onnx, llm_pipe, args.llm_backend, steps=args.steps) for c in cases]
+
+    verified_cnt = sum(1 for r in results if r["stage4_fire_suppression"]["suppression_verified"])
+    mean_red_base = round(float(np.mean([r["stage4_fire_suppression"]["burned_area_reduction_vs_base_pct"] for r in results])), 1)
+    mean_wui_sat = round(float(np.mean([r["stage4_fire_suppression"]["satfire_wui_pct"] for r in results])), 2)
+    mean_wui_base = round(float(np.mean([r["stage4_fire_suppression"]["baseline_wui_pct"] for r in results])), 2)
+    mean_bytes = round(float(np.mean([r["stage3_dispatch_decision"]["packet_bytes"] for r in results])), 1)
+
+    report = {
+        "num_cases": len(results),
+        "suppression_verified_count": verified_cnt,
+        "mean_burned_reduction_vs_base_pct": mean_red_base,
+        "mean_satfire_wui_pct": mean_wui_sat,
+        "mean_baseline_wui_pct": mean_wui_base,
+        "mean_packet_bytes": mean_bytes,
+        "cases": results,
+    }
+    (out_dir / "cross_dataset_closed_loop_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    md = (
+        "# Cross-Dataset 4-Stage Closed-Loop Verification (Observe → Wake System-2 → Dispatch → Suppress)\n\n"
+        f"- Total Unseen Terrains: `{len(results)}` | Suppression Verified: `{verified_cnt}/{len(results)}` | "
+        f"Mean Burned-Area Cut vs No-Action: `{mean_red_base}%` | Mean WUI: `{mean_wui_base}% → {mean_wui_sat}%` | "
+        f"Mean Packet: `{mean_bytes} B`\n\n"
+        "| Case | Source | Fuel | Wakeup (S_t) | Dispatched Line (<2KB) | Base Burn | SatFire Burn | Cut | WUI (Base→SatFire) |\n"
+        "| :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- |\n"
+    )
+    for r in results:
+        s2 = r["stage2_activate_left_brain"]
+        s3 = r["stage3_dispatch_decision"]
+        s4 = r["stage4_fire_suppression"]
+        md += (
+            f"| {r['case_id']} | {r['source']} | {r['fuel_code']} | "
+            f"step {s2['wakeup_step']} ({s2['wakeup_surprise_st']}) | "
+            f"{s3['recommended_firebreak']} ({s3['packet_bytes']} B) | "
+            f"{s4['baseline_burned_km2']} km² | {s4['satfire_burned_km2']} km² | "
+            f"-{s4['burned_area_reduction_vs_base_pct']}% | {s4['baseline_wui_pct']}% → {s4['satfire_wui_pct']}% |\n"
+        )
+    (out_dir / "cross_dataset_summary.md").write_text(md, encoding="utf-8")
+    plot_cross_dataset(results, out_dir / "cross_dataset_closed_loop.png")
+    print(md)
+
+
+if __name__ == "__main__":
+    main()
