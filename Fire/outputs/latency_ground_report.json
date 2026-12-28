@@ -2,88 +2,88 @@
   "experiment_a_latency": [
     {
       "delay_min": 0,
-      "wui_prot_mean": 97.43762616609402,
-      "wui_prot_std": 0.7843110720927318,
-      "burned_mean": 67.8875
+      "wui_prot_mean": 97.244456652642,
+      "wui_prot_std": 0.7015883473113694,
+      "burned_mean": 68.45
     },
     {
       "delay_min": 30,
-      "wui_prot_mean": 97.46718684036418,
-      "wui_prot_std": 0.8912663026823096,
-      "burned_mean": 68.175
+      "wui_prot_mean": 97.14087980953863,
+      "wui_prot_std": 0.6610873986673368,
+      "burned_mean": 68.85
     },
     {
       "delay_min": 60,
-      "wui_prot_mean": 97.27591717582493,
-      "wui_prot_std": 1.2153026298550886,
-      "burned_mean": 68.4125
+      "wui_prot_mean": 97.39337382596636,
+      "wui_prot_std": 0.2063650214760965,
+      "burned_mean": 68.5125
     },
     {
       "delay_min": 90,
-      "wui_prot_mean": 97.11591394525631,
-      "wui_prot_std": 0.9998595103177055,
-      "burned_mean": 69.275
+      "wui_prot_mean": 96.68836321970831,
+      "wui_prot_std": 1.2628394299576096,
+      "burned_mean": 69.7125
     },
     {
       "delay_min": 120,
-      "wui_prot_mean": 97.07742909756902,
-      "wui_prot_std": 0.666426396630594,
-      "burned_mean": 70.65
+      "wui_prot_mean": 96.91485264059448,
+      "wui_prot_std": 0.39215715042444727,
+      "burned_mean": 70.0875
     },
     {
       "delay_min": 135,
-      "wui_prot_mean": 95.35461857909543,
-      "wui_prot_std": 2.7850182562607793,
-      "burned_mean": 70.8375
+      "wui_prot_mean": 96.74434869818626,
+      "wui_prot_std": 0.5938923661225213,
+      "burned_mean": 70.925
     },
     {
       "delay_min": 150,
-      "wui_prot_mean": 95.71276847105784,
-      "wui_prot_std": 2.1569938675173117,
-      "burned_mean": 71.4
+      "wui_prot_mean": 95.12448756774332,
+      "wui_prot_std": 2.6503591846679826,
+      "burned_mean": 71.025
     },
     {
       "delay_min": 180,
-      "wui_prot_mean": 91.62694161658565,
-      "wui_prot_std": 3.61177970817926,
-      "burned_mean": 73.5125
+      "wui_prot_mean": 93.8824982363935,
+      "wui_prot_std": 3.4669201044579556,
+      "burned_mean": 72.3
     }
   ],
   "experiment_b_ground_outage": [
     {
       "outage_pct": 0,
-      "ground_wui_mean": 96.8942011550105,
-      "ground_wui_std": 0.45219430494317275,
-      "sat_wui_mean": 97.43762616609402,
-      "sat_wui_std": 0.7843110720927318
+      "ground_wui_mean": 97.66653841503555,
+      "ground_wui_std": 0.29532823453461976,
+      "sat_wui_mean": 97.244456652642,
+      "sat_wui_std": 0.7015883473113694
     },
     {
       "outage_pct": 25,
-      "ground_wui_mean": 96.8942011550105,
-      "ground_wui_std": 0.45219430494317275,
-      "sat_wui_mean": 97.43762616609402,
-      "sat_wui_std": 0.7843110720927318
+      "ground_wui_mean": 97.66653841503555,
+      "ground_wui_std": 0.29532823453461976,
+      "sat_wui_mean": 97.244456652642,
+      "sat_wui_std": 0.7015883473113694
     },
     {
       "outage_pct": 50,
-      "ground_wui_mean": 86.78855905897358,
-      "ground_wui_std": 1.7450435944903127,
-      "sat_wui_mean": 97.43762616609402,
-      "sat_wui_std": 0.7843110720927318
+      "ground_wui_mean": 96.5007874925315,
+      "ground_wui_std": 2.387198215889301,
+      "sat_wui_mean": 97.244456652642,
+      "sat_wui_std": 0.7015883473113694
     },
     {
       "outage_pct": 75,
-      "ground_wui_mean": 84.08893514328683,
-      "ground_wui_std": 7.62103849929093,
-      "sat_wui_mean": 97.43762616609402,
-      "sat_wui_std": 0.7843110720927318
+      "ground_wui_mean": 93.56953906572801,
+      "ground_wui_std": 5.340729820225246,
+      "sat_wui_mean": 97.244456652642,
+      "sat_wui_std": 0.7015883473113694
     },
     {
       "outage_pct": 100,
-      "ground_wui_mean": 87.4421007454539,
-      "ground_wui_std": 7.487845687499225,
-      "sat_wui_mean": 97.43762616609402,
-      "sat_wui_std": 0.7843110720927318
+      "ground_wui_mean": 88.94424153219329,
+      "ground_wui_std": 4.378340119153445,
+      "sat_wui_mean": 97.244456652642,
+      "sat_wui_std": 0.7015883473113694
     }
   ]
 }

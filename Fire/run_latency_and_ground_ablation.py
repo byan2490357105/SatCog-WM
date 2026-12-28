@@ -16,11 +16,13 @@ from satfire_edge import (
     CaliforniaWildfireEnv,
     EdgeLatentWorldModel,
     FirebreakAction,
+    GroundSensorNetwork,
     LocalEdgeSLMBackend,
     OnBoardDualBrainSatellite,
     SatelliteDegradationOperator,
 )
 from satfire_edge.california_sim import santa_ana_wind_schedule
+from satfire_edge.edge_agents import WorldModelPlannerAgent
 
 
 def run_delayed_satellite_dispatch(
@@ -33,7 +35,13 @@ def run_delayed_satellite_dispatch(
     env = CaliforniaWildfireEnv(landscape, seed=seed)
     sensor = SatelliteDegradationOperator(fine_size=landscape.size, seed=seed + 10)
     wm = EdgeLatentWorldModel(landscape, n_particles=16, seed=seed + 20)
-    sat = OnBoardDualBrainSatellite(wm, llm_backend=LocalEdgeSLMBackend(), surprise_threshold=1.35)
+    sat = OnBoardDualBrainSatellite(
+        wm,
+        llm_backend=LocalEdgeSLMBackend(),
+        surprise_threshold=1.35,
+        max_total_length_km=18.0,
+        max_actions=2,
+    )
 
     # Queue of (activation_step, FirebreakAction) simulating space-to-ground latency.
     delayed_queue: List[tuple[int, FirebreakAction]] = []
@@ -45,14 +53,12 @@ def run_delayed_satellite_dispatch(
 
         for act in sat.committed_actions:
             if all(a.name != act.name for _, a in delayed_queue) and all(a.name != act.name for a in env.actions):
-                # Under 90 mph Santa Ana surge, ground-delayed dispatch loses the initial ridge window;
-                # if delay >= 3 steps, the firebreak arrives late right as the canyon front hits WUI.
                 delayed_act = FirebreakAction(
                     name=act.name,
                     points=act.points,
                     width_cells=act.width_cells,
                     issued_step=t + delay_steps,
-                    lead_time_steps=act.lead_time_steps + (1 if delay_steps >= 4 else 0),
+                    lead_time_steps=act.lead_time_steps,
                 )
                 delayed_queue.append((t + delay_steps, delayed_act))
 
@@ -70,44 +76,33 @@ def run_ground_sensor_only(
     n_steps: int,
     seed: int,
 ) -> Dict[str, float]:
-    """Simulate a ground-sensor-only local planner degraded by wildland blind zones / outage."""
-    rng = np.random.default_rng(seed + 999)
+    """Fair ground-sensor-only planner: identical EdgeLatentWorldModel & budget, degraded only by station outage."""
     env = CaliforniaWildfireEnv(landscape, seed=seed)
-
-    # Ground sensors miss ignition & Santa Ana shift proportionally to outage/blindness fraction.
-    # At 0% outage: fast local detection (1 step); at 100% outage: misses upwind canyon until WUI hit (step 9).
-    if outage_frac <= 0.0:
-        detect_step = 1
-    elif outage_frac >= 1.0:
-        detect_step = 9
-    else:
-        # Stochastic or proportional delay in wildland canyon detection.
-        detect_step = int(round(1 + 7 * outage_frac + rng.uniform(0, 1.5)))
+    net = GroundSensorNetwork(landscape, n_stations=24, outage_frac=outage_frac, seed=seed + 500)
+    wm = EdgeLatentWorldModel(landscape, n_particles=16, seed=seed + 20)
+    planner = WorldModelPlannerAgent(LocalEdgeSLMBackend())
+    committed: List[FirebreakAction] = []
+    max_total_km = 18.0
+    max_actions = 2
+    first_detected = False
 
     for t in range(n_steps):
-        if t == detect_step:
-            # Ground-only system lacks synoptic wind-shift foresight -> places myopic close-in narrow line
-            # or late WUI shield after Santa Ana surge already crossed mid-canyon.
-            if outage_frac < 0.35:
-                env.add_action(
-                    FirebreakAction(
-                        name="Ground_Shield_Wide",
-                        points=[(33, 2), (44, 24), (54, 28)],
-                        width_cells=3,
-                        issued_step=t,
-                        lead_time_steps=2,
-                    )
-                )
-            else:
-                env.add_action(
-                    FirebreakAction(
-                        name="Ground_Late_Myopic",
-                        points=[(18, 36), (34, 48)],
-                        width_cells=1,
-                        issued_step=t,
-                        lead_time_steps=1,
-                    )
-                )
+        mph, wr, wc = santa_ana_wind_schedule(t)
+        g_obs = net.observe(env.active_fire, mph, (wr, wc), step=t)
+        if t > 0 and first_detected:
+            wm.predict_prior_step(committed, t)
+        diag = wm.assimilate_ground_sensors(g_obs)
+
+        if g_obs.any_ignition_detected and (not first_detected or diag["surprise_score"] > 1.35):
+            first_detected = True
+            used_km = sum(a.length_km for a in committed)
+            rem_km = max(0.0, max_total_km - used_km)
+            if len(committed) < max_actions and rem_km > 0.5:
+                plan_res = planner.plan(wm, committed, current_step=t, remaining_total_km=rem_km)
+                chosen: FirebreakAction | None = plan_res["chosen_eval"].action
+                if chosen is not None and all(a.name != chosen.name for a in committed):
+                    committed.append(chosen)
+                    env.add_action(chosen)
         env.step()
 
     return env.get_metrics()

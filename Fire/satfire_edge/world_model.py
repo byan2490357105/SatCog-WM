@@ -13,6 +13,69 @@ from .satellite_sensor import SatelliteObservation
 
 
 @dataclass
+class GroundSensorObservation:
+    """Degraded local ground-sensor network observation (subject to wildland blind zones & outage)."""
+
+    step: int
+    detected_fire_mask: np.ndarray  # (H, W) bool
+    observed_wind_mph: Optional[float]
+    observed_wind_dir: Optional[Tuple[float, float]]
+    any_ignition_detected: bool
+    surviving_count: int
+
+
+class GroundSensorNetwork:
+    """Fixed terrestrial weather/thermal sensor network with realistic WUI concentration & outages."""
+
+    def __init__(
+        self,
+        landscape: CaliforniaLandscape,
+        n_stations: int = 24,
+        outage_frac: float = 0.0,
+        seed: int = 42,
+    ) -> None:
+        self.shape = (landscape.size, landscape.size)
+        rng = np.random.default_rng(seed)
+        # Stations cluster realistically near WUI & roads; deep NE backcountry canyons are sparse.
+        rr, cc = np.mgrid[0:landscape.size, 0:landscape.size]
+        prob_map = 0.05 + 2.5 * landscape.wui_value + 0.45 * landscape.existing_road.astype(float)
+        prob_map = np.where((rr < 24) & (cc > 36), prob_map * 0.15, prob_map)
+        prob_flat = (prob_map / prob_map.sum()).ravel()
+        chosen = rng.choice(landscape.size * landscape.size, size=n_stations, replace=False, p=prob_flat)
+        all_coords = [(int(idx // landscape.size), int(idx % landscape.size)) for idx in chosen]
+
+        n_down = int(round(n_stations * np.clip(outage_frac, 0.0, 1.0)))
+        down_indices = set(rng.choice(n_stations, size=n_down, replace=False).tolist()) if n_down > 0 else set()
+        self.active_stations = [pt for i, pt in enumerate(all_coords) if i not in down_indices]
+
+        self.coverage_mask = np.zeros(self.shape, dtype=bool)
+        for r, c in self.active_stations:
+            r0, r1 = max(0, r - 3), min(landscape.size, r + 4)
+            c0, c1 = max(0, c - 3), min(landscape.size, c + 4)
+            self.coverage_mask[r0:r1, c0:c1] = True
+
+    def observe(
+        self,
+        active_fire: np.ndarray,
+        wind_mph: float,
+        wind_dir: Tuple[float, float],
+        step: int,
+    ) -> GroundSensorObservation:
+        detected = active_fire & self.coverage_mask
+        any_det = bool(np.any(detected))
+        # Wind telemetry only available if surviving stations remain near the fire or WUI.
+        has_wind = len(self.active_stations) > 0 and any_det
+        return GroundSensorObservation(
+            step=step,
+            detected_fire_mask=detected,
+            observed_wind_mph=float(wind_mph) if has_wind else None,
+            observed_wind_dir=wind_dir if has_wind else None,
+            any_ignition_detected=any_det,
+            surviving_count=len(self.active_stations),
+        )
+
+
+@dataclass
 class PlanEvaluation:
     """Counterfactual rollout summary for a candidate firebreak action."""
 
@@ -155,11 +218,23 @@ class EdgeLatentWorldModel:
         z_err = np.abs(innovation[unoccluded]) / (self.prior_goes_std[unoccluded] + 0.02)
         surprise_score = float(np.mean(z_err ** 2) * 0.65 + np.max(z_err) * 0.35)
 
-        # Check SW downwind advance innovation to detect unexpected Santa Ana wind surge.
-        sw_innovation = float(np.mean(innovation[3:, :5]))
-        if surprise_score > 1.35 and sw_innovation > 0.005:
+        # Check unoccluded downwind advance / positive innovation to detect Santa Ana wind surge.
+        pos_innov = float(np.maximum(0.0, innovation)[unoccluded].mean())
+        c_dim = self.prior_goes_mean.shape[0]
+        rr_c, cc_c = np.mgrid[0:c_dim, 0:c_dim]
+        obs_unocc = np.where(unoccluded, np.maximum(0.0, obs.goes_thermal_coarse), 0.0)
+        pri_unocc = np.where(unoccluded, np.maximum(0.0, self.prior_goes_mean), 0.0)
+        obs_sum = float(obs_unocc.sum())
+        pri_sum = float(pri_unocc.sum())
+        downwind_shift = 0.0
+        if obs_sum > 1e-4 and pri_sum > 1e-4:
+            dr_cent = float((obs_unocc * rr_c).sum() / obs_sum - (pri_unocc * rr_c).sum() / pri_sum)
+            dc_cent = float((obs_unocc * cc_c).sum() / obs_sum - (pri_unocc * cc_c).sum() / pri_sum)
+            downwind_shift = dr_cent * self.est_wind_dir[0] + dc_cent * self.est_wind_dir[1]
+
+        if surprise_score > 1.35 and (pos_innov > 0.006 or downwind_shift > 0.12):
             # Online wind belief adaptation (predictive coding updates hidden forcing).
-            self.est_wind_mph = float(min(98.0, self.est_wind_mph + 28.0))
+            self.est_wind_mph = float(min(98.0, self.est_wind_mph + 25.0))
             self.est_wind_dir = (0.72, -0.69)
 
         # Upsample unoccluded GOES innovation to gently correct fine latent belief.
@@ -182,7 +257,23 @@ class EdgeLatentWorldModel:
             "surprise_score": surprise_score,
             "est_wind_mph": self.est_wind_mph,
             "smoke_occlusion_pct": smoke_frac * 100.0,
-            "sw_innovation": sw_innovation,
+            "pos_innovation": pos_innov,
+        }
+
+    def assimilate_ground_sensors(self, ground_obs: GroundSensorObservation) -> Dict[str, float]:
+        """Assimilate surviving ground-sensor detections into the identical latent world model."""
+        if ground_obs.observed_wind_mph is not None:
+            self.est_wind_mph = ground_obs.observed_wind_mph
+        if ground_obs.observed_wind_dir is not None:
+            self.est_wind_dir = ground_obs.observed_wind_dir
+        if ground_obs.any_ignition_detected:
+            det = ground_obs.detected_fire_mask.astype(np.float32)[None, :, :]
+            self.latent_active = np.clip(np.maximum(self.latent_active, det * 0.95), 0.0, 1.0)
+            self.latent_burned = np.clip(np.maximum(self.latent_burned, det * 0.95), 0.0, 1.0)
+        return {
+            "surprise_score": 1.60 if ground_obs.any_ignition_detected else 0.0,
+            "est_wind_mph": self.est_wind_mph,
+            "smoke_occlusion_pct": 0.0,
         }
 
     def plan_firebreak_cem(

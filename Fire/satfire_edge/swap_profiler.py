@@ -10,8 +10,8 @@ from typing import Dict, List
 class SatelliteSWaPProfiler:
     """Tracks on-board compute, Jetson Orin NX power budget, and downlink compression."""
 
-    sys1_params_m: float = 38.4
-    sys1_vram_mb: float = 95.0
+    sys1_params_m: float = 1.17
+    sys1_vram_mb: float = 1.25
     sys1_idle_power_w: float = 8.5
     sys2_model_label: str = "1.5B-INT4"
     sys2_vram_gb: float = 1.85

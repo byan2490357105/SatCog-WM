@@ -135,27 +135,29 @@ class ConvLSTMBaseline(nn.Module):
 
 
 class UTAEBaseline(nn.Module):
-    """UTAE (Garnot & Landrieu, CVPR 2022) with causal L-TAE temporal attention & multi-scale skips."""
+    """UTAE (Garnot & Landrieu, ICCV 2021) with causal L-TAE temporal attention & multi-scale skips."""
 
-    def __init__(self, in_ch: int = 10, n_heads: int = 4) -> None:
+    def __init__(self, in_ch: int = 10, n_heads: int = 4, base_ch: int = 32) -> None:
         super().__init__()
         self.n_heads = n_heads
-        self.enc1 = nn.Sequential(ConvBlock(in_ch, 32), ConvBlock(32, 32))
-        self.enc2 = nn.Sequential(nn.MaxPool2d(2), ConvBlock(32, 64), ConvBlock(64, 64))
-        self.enc3 = nn.Sequential(nn.MaxPool2d(2), ConvBlock(64, 96), ConvBlock(96, 96))
+        c1, c2, c3 = base_ch, base_ch * 2, base_ch * 3
+        self.enc1 = nn.Sequential(ConvBlock(in_ch, c1), ConvBlock(c1, c1))
+        self.enc2 = nn.Sequential(nn.MaxPool2d(2), ConvBlock(c1, c2), ConvBlock(c2, c2))
+        self.enc3 = nn.Sequential(nn.MaxPool2d(2), ConvBlock(c2, c3), ConvBlock(c3, c3))
 
-        self.head_dim = 96 // n_heads
-        self.q_proj = nn.Linear(96, 96)
-        self.k_proj = nn.Linear(96, 96)
-        self.v_proj = nn.Linear(96, 96)
-        self.out_proj = nn.Conv2d(96, 96, kernel_size=1)
-        self.t_pos = nn.Parameter(torch.randn(1, 16, 96) * 0.02)
+        self.c3 = c3
+        self.head_dim = c3 // n_heads
+        self.q_proj = nn.Linear(c3, c3)
+        self.k_proj = nn.Linear(c3, c3)
+        self.v_proj = nn.Linear(c3, c3)
+        self.out_proj = nn.Conv2d(c3, c3, kernel_size=1)
+        self.t_pos = nn.Parameter(torch.randn(1, 16, c3) * 0.02)
 
         self.up2 = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False)
-        self.dec2 = nn.Sequential(ConvBlock(96 + 64, 64), ConvBlock(64, 64))
+        self.dec2 = nn.Sequential(ConvBlock(c3 + c2, c2), ConvBlock(c2, c2))
         self.up1 = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False)
-        self.dec1 = nn.Sequential(ConvBlock(64 + 32, 32), ConvBlock(32, 32))
-        self.head = nn.Conv2d(32, 2, kernel_size=1)
+        self.dec1 = nn.Sequential(ConvBlock(c2 + c1, c1), ConvBlock(c1, c1))
+        self.head = nn.Conv2d(c1, 2, kernel_size=1)
 
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
@@ -186,8 +188,8 @@ class UTAEBaseline(nn.Module):
         e3_st = torch.stack(e3_seq, dim=1)  # (B, T, 96, H/4, W/4)
         hh, ww = e3_st.shape[-2:]
 
-        # Causal L-TAE temporal attention across (B*hh*ww, T, 96)
-        tok = e3_st.permute(0, 3, 4, 1, 2).reshape(b * hh * ww, t, 96) + self.t_pos[:, :t, :]
+        # Causal L-TAE temporal attention across (B*hh*ww, T, c3)
+        tok = e3_st.permute(0, 3, 4, 1, 2).reshape(b * hh * ww, t, self.c3) + self.t_pos[:, :t, :]
         q = self.q_proj(tok).view(b * hh * ww, t, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(tok).view(b * hh * ww, t, self.n_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(tok).view(b * hh * ww, t, self.n_heads, self.head_dim).transpose(1, 2)
@@ -197,7 +199,7 @@ class UTAEBaseline(nn.Module):
         scores = scores.masked_fill(causal_mask.unsqueeze(0).unsqueeze(0), -1e4)
         attn = torch.softmax(scores, dim=-1)  # (N, H, T, T)
 
-        ctx = torch.matmul(attn, v).transpose(1, 2).reshape(b, hh, ww, t, 96).permute(0, 3, 4, 1, 2)
+        ctx = torch.matmul(attn, v).transpose(1, 2).reshape(b, hh, ww, t, self.c3).permute(0, 3, 4, 1, 2)
         # Mean head attention weights (B, T, T, hh, ww) for multi-scale skip weighting
         w_t = attn.mean(dim=1).view(b, hh, ww, t, t).permute(0, 3, 4, 1, 2)  # (B, T_q, T_k, hh, ww)
 
@@ -422,7 +424,8 @@ def evaluate_model(
     act_tp = act_fp = act_fn = 0.0
     burn_tp = burn_fp = burn_fn = 0.0
     prob_list, gt_list = [], []
-    sample_preds: List[np.ndarray] = []
+    calm_surprises: List[float] = []
+    growth_surprises: List[float] = []
     t_start = time.perf_counter()
     n_frames = 0
 
@@ -452,6 +455,16 @@ def evaluate_model(
             out = model.forward_sequence(static_ctx, goes_seq, smoke_seq, action_seq, wind_seq, deterministic=True)
             act_prob = torch.sigmoid(out["active_logits"])
             burn_prob = torch.sigmoid(out["burned_logits"])
+            if "surprises" in out and active_gt.shape[1] > 1:
+                surp_np = out["surprises"][:, 1:].cpu().numpy()
+                area_prev = active_gt[:, :-1].sum(dim=(2, 3, 4)).cpu().numpy() + 1.0
+                area_curr = active_gt[:, 1:].sum(dim=(2, 3, 4)).cpu().numpy() + 1.0
+                rel_growth = (area_curr - area_prev) / area_prev
+                growth_mask = rel_growth > 0.25
+                if growth_mask.any():
+                    growth_surprises.extend(surp_np[growth_mask].tolist())
+                if (~growth_mask).any():
+                    calm_surprises.extend(surp_np[~growth_mask].tolist())
         else:
             out = model.forward_sequence(static_ctx, goes_seq, smoke_seq, wind_seq)
             act_prob = torch.sigmoid(out["active_logits"])
@@ -492,19 +505,20 @@ def evaluate_model(
     auprc = float(average_precision_score(y_true > 0.5, y_score)) if (y_true > 0.5).any() else 0.0
     params = model.count_parameters() if model is not None else 0
 
-    return (
-        {
-            "model": name,
-            "params": int(params),
-            "active_f1": round(act_f1, 4),
-            "active_iou": round(act_iou, 4),
-            "burned_iou": round(burn_iou, 4),
-            "burned_dice": round(burn_dice, 4),
-            "auprc": round(auprc, 4),
-            "latency_ms_per_frame": round(elapsed_ms, 3),
-        },
-        sample_preds,
-    )
+    res_dict: Dict[str, Any] = {
+        "model": name,
+        "params": int(params),
+        "active_f1": round(act_f1, 4),
+        "active_iou": round(act_iou, 4),
+        "burned_iou": round(burn_iou, 4),
+        "burned_dice": round(burn_dice, 4),
+        "auprc": round(auprc, 4),
+        "latency_ms_per_frame": round(elapsed_ms, 3),
+    }
+    if calm_surprises or growth_surprises:
+        res_dict["surprise_calm_mean"] = round(float(np.mean(calm_surprises)), 4) if calm_surprises else 0.0
+        res_dict["surprise_growth_mean"] = round(float(np.mean(growth_surprises)), 4) if growth_surprises else 0.0
+    return (res_dict, sample_preds)
 
 
 def benchmark_onnx_retention(
@@ -535,16 +549,17 @@ def benchmark_onnx_retention(
     sm_d = torch.zeros(1, 1, 8, 8)
     ac_d = torch.zeros(1, 2, 64, 64)
     wd_d = torch.tensor([[0.45, 0.7, -0.7]], dtype=torch.float32)
+    hp_d = torch.tensor([1.0], dtype=torch.float32)
 
     fp32_path = str(out_dir / "satfire_wm_fp32.onnx")
     export_kwargs: Dict[str, Any] = {
-        "input_names": ["h_prev", "mu_prior_prev", "logvar_prior_prev", "static_ctx", "goes_obs", "smoke_mask", "action_eff", "wind_vec"],
+        "input_names": ["h_prev", "mu_prior_prev", "logvar_prior_prev", "static_ctx", "goes_obs", "smoke_mask", "action_eff", "wind_vec", "has_prior"],
         "output_names": ["h_next", "mu_prior_next", "logvar_prior_next", "active_prob", "burned_prob", "goes_pred", "surprise"],
         "opset_version": 17,
     }
     if "dynamo" in inspect.signature(torch.onnx.export).parameters:
         export_kwargs["dynamo"] = False
-    torch.onnx.export(wrapper, (h_d, mu_d, lv_d, st_d, g_d, sm_d, ac_d, wd_d), fp32_path, **export_kwargs)
+    torch.onnx.export(wrapper, (h_d, mu_d, lv_d, st_d, g_d, sm_d, ac_d, wd_d, hp_d), fp32_path, **export_kwargs)
 
     int8_path = str(out_dir / "satfire_wm_int8.onnx")
     quantize_dynamic(fp32_path, int8_path, weight_type=QuantType.QUInt8)
@@ -576,6 +591,7 @@ def benchmark_onnx_retention(
                     "smoke_mask": smoke_m[:, step].numpy(),
                     "action_eff": batch["action_seq"][:, step].numpy(),
                     "wind_vec": batch["wind_seq"][:, step].numpy(),
+                    "has_prior": np.array([0.0 if step == 0 else 1.0], dtype=np.float32),
                 }
                 h_p, mu_p, lv_p, _, burn_p, _, _ = sess.run(None, feed)
                 n_frames += 1
@@ -726,7 +742,7 @@ def save_outputs(
             qual_batch["static_ctx"][i, 0].numpy(),
             qual_batch["burned_gt"][i, -1, 0].numpy(),
             qual_preds["UNet-2D"][i],
-            qual_preds["UTAE (CVPR 22)"][i],
+            qual_preds["UTAE (ICCV 21)"][i],
             qual_preds["SimVP (CVPR 22)"][i],
             qual_preds["ConvLSTM"][i],
             qual_preds["SatFire-WM (Full)"][i],
@@ -780,6 +796,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cache-file", type=str, default="")
     p.add_argument("--no-preload-ram", action="store_true")
     p.add_argument("--amp", action="store_true")
+    p.add_argument("--matched-params", action="store_true", help="Widen ConvLSTM/UTAE/SimVP baselines to ~1.1M params")
     p.add_argument("--out-dir", type=str, default="./outputs_wildfirespreadts")
     return p.parse_args()
 
@@ -805,9 +822,14 @@ def main() -> None:
         train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=0, pin_memory=True)
 
         unet = UNet2DBaseline()
-        convlstm = ConvLSTMBaseline()
-        utae = UTAEBaseline()
-        simvp = SimVPBaseline()
+        if args.matched_params:
+            convlstm = ConvLSTMBaseline(hid=128)
+            utae = UTAEBaseline(base_ch=52)
+            simvp = SimVPBaseline(hid=160)
+        else:
+            convlstm = ConvLSTMBaseline()
+            utae = UTAEBaseline()
+            simvp = SimVPBaseline()
         satfire_nogate = SatFireJEPAWorldModel(static_ch=5, latent_ch=64, hidden_ch=96)
         satfire_full = SatFireJEPAWorldModel(static_ch=5, latent_ch=64, hidden_ch=96)
 
@@ -822,7 +844,7 @@ def main() -> None:
             ("Persistence", None, False, False),
             ("UNet-2D", unet, False, False),
             ("ConvLSTM", convlstm, False, False),
-            ("UTAE (CVPR 22)", utae, False, False),
+            ("UTAE (ICCV 21)", utae, False, False),
             ("SimVP (CVPR 22)", simvp, False, False),
             ("SatFire-WM (No-Gate)", satfire_nogate, True, True),
             ("SatFire-WM (Full)", satfire_full, True, False),

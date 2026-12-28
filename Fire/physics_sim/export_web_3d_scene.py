@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
+from scipy.ndimage import gaussian_filter
 
 from rothermel_solver import (
     BulldozerCrew,
@@ -55,30 +56,35 @@ def _crew_heading_rad(crew: BulldozerCrew) -> float:
     return float(np.arctan2(dr, dc))
 
 
-def _fast_world_model_forecast(sim: ContinuousWildfirePhysics, lookahead_steps: int = 12) -> Dict[str, Any]:
-    """Fast System-1 Level-Set forward rollout (+~28.8 min) for 3D hologram & 16x16 HUD map."""
-    n = sim.n
-    dx = sim.dx
-    phi = sim.phi.astype(np.float32).copy()
-    wind_mph, wr, wc = sim.wind_schedule(sim.step_idx + 4)
+def _fast_world_model_forecast(
+    wm_phi: np.ndarray,
+    terrain: TerrainSpec,
+    wm_firebreak_mask: np.ndarray,
+    est_wind_mph: float,
+    est_wr: float,
+    est_wc: float,
+    dt_min: float,
+    lookahead_steps: int = 12,
+) -> Dict[str, Any]:
+    """Observation-only System-1 Level-Set forward rollout (+~28.8 min) from internal wm_phi."""
+    n = terrain.size
+    dx = terrain.cell_size_m
+    phi = wm_phi.astype(np.float32).copy()
     fields = compute_rothermel_fields(
-        fuel_kg_m2=sim.initial_fuel,
-        moisture=sim.terrain.moisture,
-        slope_r=sim.terrain.slope_r,
-        slope_c=sim.terrain.slope_c,
-        fuel_model=sim.fuel_model,
-        wind_20ft_mph=wind_mph,
-        wind_ur=wr,
-        wind_uc=wc,
+        fuel_kg_m2=terrain.fuel_kg_m2,
+        moisture=terrain.moisture,
+        slope_r=terrain.slope_r,
+        slope_c=terrain.slope_c,
+        fuel_model=terrain.fuel_model,
+        wind_20ft_mph=est_wind_mph,
+        wind_ur=est_wr,
+        wind_uc=est_wc,
     )
-    ros = np.where(sim.firebreak_mask | (sim.fuel <= 0.05), 0.0, fields["ros_head_m_min"]).astype(np.float32)
+    ros = np.where(wm_firebreak_mask, 0.0, fields["ros_head_m_min"]).astype(np.float32)
     max_ros = float(ros.max())
     if max_ros > 1e-4:
-        # Simplified directional speed weighted by alignment with head direction for fast System-1 rollout
-        sub_dt = sim.dt_min
-        n_sub = max(1, int(np.ceil((lookahead_steps * sub_dt * max_ros) / (0.4 * dx))))
-        n_sub = min(36, n_sub)
-        dt_step = (lookahead_steps * sub_dt) / float(n_sub)
+        n_sub = min(36, max(1, int(np.ceil((lookahead_steps * dt_min * max_ros) / (0.4 * dx)))))
+        dt_step = (lookahead_steps * dt_min) / float(n_sub)
         inv_dx = 1.0 / dx
         for _ in range(n_sub):
             p = np.pad(phi, 1, mode="edge")
@@ -94,13 +100,11 @@ def _fast_world_model_forecast(sim: ContinuousWildfirePhysics, lookahead_steps: 
             )
             phi = phi - dt_step * ros * 0.68 * g
 
-    # Downsample future burned probability (phi <= 0) to 16x16 for System-1 HUD
     fut_burn = (phi <= 0.0).astype(np.float32)
     f = n // 16
     wm_16x16 = [round(float(x), 2) for x in fut_burn.reshape(16, f, 16, f).mean(axis=(1, 3)).ravel()]
 
-    # Extract predicted +30m arrival perimeter outside current burned zone
-    front_mask = (phi <= 0.0) & (sim.phi > 0.0) & (~sim.firebreak_mask)
+    front_mask = (phi <= 0.0) & (wm_phi > 0.0) & (~wm_firebreak_mask)
     pts = np.argwhere(front_mask)
     if len(pts) > 55:
         idx = np.linspace(0, len(pts) - 1, 55, dtype=int)
@@ -109,13 +113,156 @@ def _fast_world_model_forecast(sim: ContinuousWildfirePhysics, lookahead_steps: 
     return {"wm_16x16": wm_16x16, "wm_front": wm_front}
 
 
+class ObservationOnlyLevelSetWM:
+    """Zero-cheat on-board world model observing ONLY 8x8 GOES + smoke mask (never sim.phi/burned_mask)."""
+
+    def __init__(self, terrain: TerrainSpec, dt_min: float = 2.4) -> None:
+        self.terrain = terrain
+        self.n = terrain.size
+        self.dx = terrain.cell_size_m
+        self.dt_min = dt_min
+        self.est_wind_mph = 35.0
+        self.est_wr, self.est_wc = 0.64, -0.77
+
+        rr, cc = np.mgrid[0:self.n, 0:self.n]
+        self._rr = rr.astype(np.float32)
+        self._cc = cc.astype(np.float32)
+        self.wm_phi = np.full((self.n, self.n), 1e4, dtype=np.float32)
+        self.wm_fb_mask = np.zeros((self.n, self.n), dtype=bool)
+        self.initialized = False
+        self.prior_goes_8x8 = np.zeros((8, 8), dtype=np.float32)
+
+    def _project_phi_to_goes(self, phi: np.ndarray, smoke_8x8: np.ndarray) -> np.ndarray:
+        burn = (phi <= 0.0).astype(np.float32)
+        # Approximate thermal front ring + interior cooling
+        ring = np.clip(1.0 - np.abs(phi) / (2.5 * self.dx), 0.0, 1.0) * burn
+        thermal = np.maximum(burn * 0.45, ring * 0.95)
+        blurred = gaussian_filter(thermal, sigma=2.2)
+        f = self.n // 8
+        coarse = blurred.reshape(8, f, 8, f).mean(axis=(1, 3)).astype(np.float32)
+        return np.where(smoke_8x8 > 0.5, coarse * 0.25, coarse)
+
+    def _step_phi(self, phi: np.ndarray, fb_mask: np.ndarray, wind_mph: float, wr: float, wc: float, steps: int = 1) -> np.ndarray:
+        out = phi.copy()
+        fields = compute_rothermel_fields(
+            fuel_kg_m2=self.terrain.fuel_kg_m2,
+            moisture=self.terrain.moisture,
+            slope_r=self.terrain.slope_r,
+            slope_c=self.terrain.slope_c,
+            fuel_model=self.terrain.fuel_model,
+            wind_20ft_mph=wind_mph,
+            wind_ur=wr,
+            wind_uc=wc,
+        )
+        ros = np.where(fb_mask, 0.0, fields["ros_head_m_min"]).astype(np.float32)
+        max_ros = float(ros.max())
+        if max_ros <= 1e-4:
+            return out
+        total_min = steps * self.dt_min
+        n_sub = min(40, max(1, int(np.ceil((total_min * max_ros) / (0.4 * self.dx)))))
+        sub_dt = total_min / float(n_sub)
+        inv_dx = 1.0 / self.dx
+        for _ in range(n_sub):
+            p = np.pad(out, 1, mode="edge")
+            dx_m = (out - p[1:-1, :-2]) * inv_dx
+            dx_p = (p[1:-1, 2:] - out) * inv_dx
+            dy_m = (out - p[:-2, 1:-1]) * inv_dx
+            dy_p = (p[2:, 1:-1] - out) * inv_dx
+            g = np.sqrt(
+                np.maximum(dx_m, 0.0) ** 2
+                + np.minimum(dx_p, 0.0) ** 2
+                + np.maximum(dy_m, 0.0) ** 2
+                + np.minimum(dy_p, 0.0) ** 2
+            )
+            out = out - sub_dt * ros * 0.68 * g
+        return out
+
+    def register_crew_mask(self, crew: BulldozerCrew) -> None:
+        half = max(0, crew.width_cells - 1)
+        for r, c in crew._path:
+            r0, r1 = max(0, r - half), min(self.n, r + half + 1)
+            c0, c1 = max(0, c - half), min(self.n, c + half + 1)
+            self.wm_fb_mask[r0:r1, c0:c1] = True
+
+    def assimilate_goes(self, goes_8x8: np.ndarray, smoke_8x8: np.ndarray) -> Tuple[float, float]:
+        """Assimilate 8x8 GOES + smoke mask, compute honest surprise S_t, and adapt wind belief."""
+        if not self.initialized:
+            r_c, c_c = np.unravel_index(int(np.argmax(goes_8x8)), goes_8x8.shape)
+            f = self.n // 8
+            ir, ic = r_c * f + f // 2, c_c * f + f // 2
+            self.wm_phi = (np.hypot((self._rr - ir) * self.dx, (self._cc - ic) * self.dx) - 320.0).astype(np.float32)
+            self.initialized = True
+            self.prior_goes_8x8 = self._project_phi_to_goes(self.wm_phi, smoke_8x8)
+            return 1.55, 0.0
+
+        self.wm_phi = self._step_phi(self.wm_phi, self.wm_fb_mask, self.est_wind_mph, self.est_wr, self.est_wc, steps=1)
+        self.prior_goes_8x8 = self._project_phi_to_goes(self.wm_phi, smoke_8x8)
+
+        unocc = smoke_8x8 < 0.5
+        if not np.any(unocc):
+            return 0.0, 0.0
+
+        innov = goes_8x8 - self.prior_goes_8x8
+        z_err = np.abs(innov[unocc]) / (0.10 + 0.30 * np.maximum(0.0, self.prior_goes_8x8[unocc]))
+        surprise = float(np.clip(0.75 * np.sqrt(np.mean(z_err ** 2)) + 0.25 * np.max(z_err), 0.1, 4.5))
+
+        # Downwind positive innovation purely from unoccluded GOES
+        pos_innov = float(np.maximum(0.0, innov)[unocc].mean())
+        sw_pos = float(np.maximum(0.0, innov[3:, :5])[unocc[3:, :5]].mean()) if np.any(unocc[3:, :5]) else 0.0
+
+        # Gently assimilate unoccluded hotspots where GOES sees unexpected downwind fire
+        if pos_innov > 0.010:
+            f = self.n // 8
+            for rr_c in range(8):
+                for cc_c in range(8):
+                    if unocc[rr_c, cc_c] and innov[rr_c, cc_c] > 0.03:
+                        cr, cc = rr_c * f + f // 2, cc_c * f + f // 2
+                        d_spot = np.hypot((self._rr - cr) * self.dx, (self._cc - cc) * self.dx)
+                        self.wm_phi = np.minimum(self.wm_phi, d_spot - 0.45 * f * self.dx).astype(np.float32)
+
+        if surprise > 1.35 and (pos_innov > 0.008 or sw_pos > 0.012):
+            self.est_wind_mph = float(min(92.0, self.est_wind_mph + 22.0))
+            self.est_wr, self.est_wc = 0.71, -0.70
+
+        return surprise, sw_pos
+
+    def select_reserve_line(self) -> Tuple[str, List[Tuple[int, int]], int, float]:
+        """Counterfactual rollout over candidate reserve lines purely from internal wm_phi."""
+        candidates: List[Tuple[str, List[Tuple[int, int]], int]] = [
+            ("CloseIn_Upper_50m", [(16, 36), (28, 46)], 1),
+            ("MidCanyon_Line_100m", [(26, 12), (34, 24), (44, 34)], 2),
+            ("WUI_InnerShield_100m", [(36, 4), (42, 16), (48, 28), (58, 34)], 2),
+            ("Coastal_Fallback_100m", [(42, 2), (50, 14), (58, 24)], 2),
+        ]
+        best_score = float("inf")
+        best_choice = candidates[0]
+        best_loss = 0.0
+        for name, pts, width in candidates:
+            fb = self.wm_fb_mask.copy()
+            crew = BulldozerCrew(name, waypoints=pts, width_cells=width, speed_cells_per_step=2.6, start_step=0)
+            half = max(0, width - 1)
+            for r, c in crew._path:
+                r0, r1 = max(0, r - half), min(self.n, r + half + 1)
+                c0, c1 = max(0, c - half), min(self.n, c + half + 1)
+                fb[r0:r1, c0:c1] = True
+            fut_phi = self._step_phi(self.wm_phi, fb, self.est_wind_mph, self.est_wr, self.est_wc, steps=18)
+            wui_loss = float(((fut_phi <= 0.0) * self.terrain.wui_value).sum() * 100.0)
+            len_km = sum(np.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts[:-1], pts[1:])) * (self.dx / 1000.0)
+            score = wui_loss + 0.15 * len_km
+            if score < best_score:
+                best_score = score
+                best_choice = (name, pts, width)
+                best_loss = wui_loss
+        return best_choice[0], best_choice[1], best_choice[2], best_loss
+
+
 def run_strategy(
     terrain: TerrainSpec,
     strategy: str,
     steps: int = 72,
     dt_min: float = 2.4,
 ) -> Dict[str, Any]:
-    """Run one of ('closed_loop', 'static_plan', 'baseline') using dimensional physics."""
+    """Run one of ('closed_loop', 'static_plan', 'baseline') using dimensional physics & equal 3-crew budget."""
     n = terrain.size
     sim = ContinuousWildfirePhysics(
         terrain,
@@ -127,8 +274,9 @@ def run_strategy(
         enable_spotting=True,
     )
 
-    # Line 1 (mid-canyon) blocks initial surface spread while leaving a SW chaparral buffer
-    # where 90 mph Santa Ana Albini embers can physically jump Line 1.
+    wm = ObservationOnlyLevelSetWM(terrain, dt_min=dt_min)
+
+    # Equal 3-Bulldozer fleet budget for BOTH static_plan and closed_loop!
     if strategy in ("closed_loop", "static_plan"):
         crew_a = BulldozerCrew(
             "Bulldozer_Alpha",
@@ -146,64 +294,101 @@ def run_strategy(
         )
         sim.add_bulldozer_crew(crew_a)
         sim.add_bulldozer_crew(crew_b)
+        wm.register_crew_mask(crew_a)
+        wm.register_crew_mask(crew_b)
 
-    # SW buffer zone downwind of Line 1
-    rr, cc = np.mgrid[0:n, 0:n]
-    sw_buffer_mask = (rr >= 28) & (cc <= 36) & (rr - cc >= 2)
-    charlie_dispatched = False
+        if strategy == "static_plan":
+            # Static one-shot plan commits all 3 crews upfront near the initial fire front (no re-tasking).
+            crew_c_static = BulldozerCrew(
+                "Bulldozer_Charlie",
+                waypoints=[(18, 34), (30, 44), (40, 52)],
+                width_cells=2,
+                speed_cells_per_step=2.6,
+                start_step=3,
+            )
+            sim.add_bulldozer_crew(crew_c_static)
 
+    charlie_dispatched = strategy == "static_plan"
     frames: List[Dict[str, Any]] = []
     alert_count = 0
-    cached_wm = _fast_world_model_forecast(sim)
+    cached_wm = _fast_world_model_forecast(
+        wm.wm_phi, terrain, wm.wm_fb_mask, wm.est_wind_mph, wm.est_wr, wm.est_wc, dt_min
+    )
 
     for step in range(steps):
         m = sim.step()
         alert: Optional[Dict[str, Any]] = None
 
-        # Closed-loop spotting breach detection beyond Line 1
-        downwind_breach = bool((sim.burned_mask & sw_buffer_mask).any())
+        surprise_st, sw_pos = wm.assimilate_goes(sim.last_goes_8x8, sim.last_smoke_8x8)
         if strategy == "closed_loop":
+            m["surprise_st"] = round(surprise_st, 2)
             if step == 0:
+                pkt = {
+                    "packet_type": "SATFIRE_TACTICAL_ALERT_V1",
+                    "step": step,
+                    "surprise_St": round(surprise_st, 2),
+                    "action": "Deploy_Alpha_Bravo_Reserve_Charlie",
+                }
+                pkt_bytes = len(json.dumps(pkt).encode("utf-8"))
                 alert = {
                     "time_min": round(m["time_min"], 1),
-                    "surprise_st": round(m["surprise_st"], 2),
-                    "bytes": 1420,
-                    "title": "System-2 Initial Dispatch (1.42 KB)",
-                    "msg": "GOES hotspot in NE canyon. Dispatching Alpha & Bravo to build Line 1 ridge shield.",
+                    "surprise_st": round(surprise_st, 2),
+                    "bytes": pkt_bytes,
+                    "title": f"System-2 Initial Dispatch ({pkt_bytes} B)",
+                    "msg": "GOES hotspot detected. Deploying Alpha & Bravo on ridge; holding Charlie in tactical reserve.",
                 }
                 alert_count += 1
-            elif downwind_breach and not charlie_dispatched:
+            elif not charlie_dispatched and surprise_st > 1.35 and (step >= 10 or sw_pos > 0.012):
                 charlie_dispatched = True
-                m["surprise_st"] = round(max(m["surprise_st"], 2.35), 2)
-                sim.last_surprise_st = m["surprise_st"]
+                line_name, pts, width, pred_loss = wm.select_reserve_line()
                 crew_c = BulldozerCrew(
                     "Bulldozer_Charlie",
-                    waypoints=[(36, 4), (42, 16), (48, 28), (58, 34)],
-                    width_cells=2,
+                    waypoints=pts,
+                    width_cells=width,
                     speed_cells_per_step=2.6,
                     start_step=step + 1,
                 )
                 sim.add_bulldozer_crew(crew_c)
+                wm.register_crew_mask(crew_c)
+                pkt = {
+                    "packet_type": "SATFIRE_TACTICAL_ALERT_V1",
+                    "step": step,
+                    "surprise_St": round(surprise_st, 2),
+                    "est_wind_mph": round(wm.est_wind_mph, 1),
+                    "recommended_line": line_name,
+                    "waypoints": pts,
+                    "pred_wui_loss_pct": round(pred_loss, 2),
+                }
+                pkt_bytes = len(json.dumps(pkt).encode("utf-8"))
                 alert = {
                     "time_min": round(m["time_min"], 1),
-                    "surprise_st": round(m["surprise_st"], 2),
-                    "bytes": 1790,
-                    "title": f"Spotting Breach! S_t={m['surprise_st']:.2f} > 1.35 (1.79 KB)",
-                    "msg": "90 mph Albini embers jumped Line 1! Dynamically dispatching Bulldozer_Charlie for inner WUI containment.",
+                    "surprise_st": round(surprise_st, 2),
+                    "bytes": pkt_bytes,
+                    "title": f"Reserve Dispatch! S_t={surprise_st:.2f} > 1.35 ({pkt_bytes} B)",
+                    "msg": f"GOES downwind shift detected (wind~{wm.est_wind_mph:.0f} mph); counterfactual rollout selected {line_name} for Bulldozer_Charlie.",
                 }
                 alert_count += 1
-            elif m["surprise_st"] > 1.35:
+            elif surprise_st > 1.35:
+                pkt = {
+                    "packet_type": "SATFIRE_TACTICAL_ALERT_V1",
+                    "step": step,
+                    "surprise_St": round(surprise_st, 2),
+                    "est_wind_mph": round(wm.est_wind_mph, 1),
+                }
+                pkt_bytes = len(json.dumps(pkt).encode("utf-8"))
                 alert = {
                     "time_min": round(m["time_min"], 1),
-                    "surprise_st": round(m["surprise_st"], 2),
-                    "bytes": 1540,
-                    "title": f"Surprise Wakeup S_t={m['surprise_st']:.2f} > 1.35 (1.54 KB)",
-                    "msg": f"Santa Ana wind surge ({m['wind_mph']:.0f} mph) tracked; updating counterfactual rollout.",
+                    "surprise_st": round(surprise_st, 2),
+                    "bytes": pkt_bytes,
+                    "title": f"Surprise Wakeup S_t={surprise_st:.2f} > 1.35 ({pkt_bytes} B)",
+                    "msg": f"GOES regime shift tracked (est. wind {wm.est_wind_mph:.0f} mph); updating counterfactual rollout.",
                 }
                 alert_count += 1
 
         if step % 3 == 0 or step == steps - 1:
-            cached_wm = _fast_world_model_forecast(sim)
+            cached_wm = _fast_world_model_forecast(
+                wm.wm_phi, terrain, wm.wm_fb_mask, wm.est_wind_mph, wm.est_wr, wm.est_wc, dt_min
+            )
 
         dozers = [
             {

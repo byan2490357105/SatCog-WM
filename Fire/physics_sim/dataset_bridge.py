@@ -18,26 +18,35 @@ from rothermel_solver import (
 
 
 def load_wildfirespreadts_terrain(path: str, target_size: int = 96) -> TerrainSpec:
-    """Load real 375m DEM, slope & vegetation/fuel from a WildfireSpreadTS .h5/.npz file."""
+    """Load real 375m DEM, slope & vegetation/fuel from a WildfireSpreadTS .tif/.h5/.npz file."""
     p = Path(path)
-    if p.suffix == ".npz":
+    if p.suffix == ".tif":
+        import rasterio
+
+        with rasterio.open(p) as src:
+            frame0 = np.nan_to_num(src.read().astype(np.float32), nan=0.0)
+    elif p.suffix == ".npz":
         arr = np.load(p)["data"]  # (T, 23, H, W)
+        frame0 = np.nan_to_num(arr[0], nan=0.0).astype(np.float32)
     else:
         import h5py
 
         with h5py.File(p, "r") as f:
             key = list(f.keys())[0]
             arr = f[key][:]
+        frame0 = np.nan_to_num(arr[0], nan=0.0).astype(np.float32)
 
-    # Use timestep 0 static/initial channels (DEM, NDVI/vegetation, active fire).
-    frame0 = np.nan_to_num(arr[0], nan=0.0).astype(np.float32)
     h, w = frame0.shape[-2:]
     scale_h = target_size / float(h)
     scale_w = target_size / float(w)
 
-    # Approximate channel mapping: ch0=NDVI/fuel proxy, ch12/ch13 or ch1=elevation proxy.
-    ndvi_raw = zoom(frame0[0], (scale_h, scale_w), order=1)
-    elev_raw = zoom(frame0[min(12, frame0.shape[0] - 1)], (scale_h, scale_w), order=1)
+    # Official WildfireSpreadTS 23-channel indices: ch3=NDVI, ch14=Elevation.
+    ch_ndvi = 3 if frame0.shape[0] > 3 else 0
+    ch_elev = 14 if frame0.shape[0] > 14 else min(12, frame0.shape[0] - 1)
+    ndvi_raw = zoom(frame0[ch_ndvi], (scale_h, scale_w), order=1)
+    if ndvi_raw.max() > 2.0:
+        ndvi_raw = ndvi_raw / 10000.0
+    elev_raw = zoom(frame0[ch_elev], (scale_h, scale_w), order=1)
     elev_m = np.clip((elev_raw - elev_raw.min()) / (elev_raw.max() - elev_raw.min() + 1e-6) * 800.0 + 40.0, 20.0, 900.0)
 
     cell_size_m = (h * 375.0) / float(target_size)
@@ -106,7 +115,7 @@ def export_neural_wm_dataset(
                 m = sim.step()
             wind_mph, wr, wc = sim.wind_schedule(sim.step_idx)
             goes_all[i, t, 0] = sim.last_goes_8x8
-            smoke_all[i, t, 0] = (sim.last_smoke_pct > 25.0) * np.ones((8, 8), dtype=np.float32) * 0.4
+            smoke_all[i, t, 0] = sim.last_smoke_8x8
             action_all[i, t, 0] = sim.firebreak_mask.astype(np.float32)
             action_all[i, t, 1] = sim.firebreak_mask.astype(np.float32) * 0.5
             wind_all[i, t] = np.array([wind_mph / 100.0, wr, wc], dtype=np.float32)

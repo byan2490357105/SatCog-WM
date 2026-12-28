@@ -47,11 +47,18 @@ class LocalEdgeSLMBackend:
         elif role == "planner":
             top = user_payload.get("top_candidate", {})
             rejected = user_payload.get("rejected_candidate", {})
-            summary = (
-                f"Selected '{top.get('name', 'N/A')}' (width={top.get('width_m', 0)}m, "
-                f"saved={top.get('wui_saved_pct', 0):.1f}%, breach_risk={top.get('breach_risk_pct', 0):.1f}%). "
-                f"Rejected '{rejected.get('name', 'N/A')}' due to {rejected.get('breach_risk_pct', 0):.1f}% spotting breach risk."
-            )
+            rej_name = rejected.get("name", "None")
+            if rej_name == "None":
+                summary = (
+                    f"Selected '{top.get('name', 'N/A')}' (width={top.get('width_m', 0)}m, "
+                    f"saved={top.get('wui_saved_pct', 0):.1f}%, breach_risk={top.get('breach_risk_pct', 0):.1f}%)."
+                )
+            else:
+                summary = (
+                    f"Selected '{top.get('name', 'N/A')}' (width={top.get('width_m', 0)}m, "
+                    f"saved={top.get('wui_saved_pct', 0):.1f}%, breach_risk={top.get('breach_risk_pct', 0):.1f}%). "
+                    f"Rejected '{rej_name}' due to {rejected.get('breach_risk_pct', 0):.1f}% spotting breach risk."
+                )
         else:
             summary = user_payload.get("causal_summary", "Tactical firebreak packet compressed.")
 
@@ -184,23 +191,29 @@ class WorldModelPlannerAgent:
         existing_actions: List[FirebreakAction],
         current_step: int,
         budget_km: float = 14.0,
+        remaining_total_km: float = 18.0,
     ) -> Dict[str, Any]:
+        existing_names = {a.name for a in existing_actions}
         candidates = [
             c
             for c in self.propose_candidates(current_step, world_model.est_wind_mph)
-            if c.length_km <= budget_km
+            if c.length_km <= min(budget_km, remaining_total_km) and c.name not in existing_names
         ]
-        # Avoid re-issuing an already active line with the same name.
-        existing_names = {a.name for a in existing_actions}
-        fresh_candidates = [c for c in candidates if c.name not in existing_names]
-        if not fresh_candidates:
-            fresh_candidates = candidates
+        if not candidates:
+            return {
+                "chosen_eval": PlanEvaluation(None, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                "all_evals": [],
+                "wm_plan_ms": 0.0,
+                "llm_plan_ms": 0.0,
+                "planner_rationale": "Cumulative firebreak budget exhausted; monitoring active containment.",
+            }
 
         evals, wm_ms = world_model.plan_firebreak_cem(
-            fresh_candidates, existing_actions, current_step=current_step, horizon=8
+            candidates, existing_actions, current_step=current_step, horizon=8
         )
         best = evals[0]
-        worst_or_risky = max(evals, key=lambda e: e.breach_risk_pct)
+        other_evals = [e for e in evals[1:]]
+        worst_or_risky = max(other_evals, key=lambda e: e.breach_risk_pct) if other_evals else None
 
         payload = {
             "agent_role": "planner",
@@ -211,8 +224,8 @@ class WorldModelPlannerAgent:
                 "breach_risk_pct": best.breach_risk_pct,
             },
             "rejected_candidate": {
-                "name": worst_or_risky.action.name if worst_or_risky.action else "None",
-                "breach_risk_pct": worst_or_risky.breach_risk_pct,
+                "name": worst_or_risky.action.name if (worst_or_risky and worst_or_risky.action) else "None",
+                "breach_risk_pct": worst_or_risky.breach_risk_pct if worst_or_risky else 0.0,
             },
         }
         res = self.llm.reason(
@@ -277,10 +290,14 @@ class OnBoardDualBrainSatellite:
         world_model: EdgeLatentWorldModel,
         llm_backend: Optional[EdgeLLMBackend] = None,
         surprise_threshold: float = 1.35,
+        max_total_length_km: float = 18.0,
+        max_actions: int = 2,
     ) -> None:
         self.wm = world_model
         self.llm = llm_backend or LocalEdgeSLMBackend()
         self.surprise_threshold = surprise_threshold
+        self.max_total_length_km = max_total_length_km
+        self.max_actions = max_actions
 
         self.perception_agent = PerceptionAssimilatorAgent(self.llm)
         self.planner_agent = WorldModelPlannerAgent(self.llm)
@@ -312,17 +329,25 @@ class OnBoardDualBrainSatellite:
 
         if woke_system2 and trigger_reason is not None:
             self.wake_steps.append(obs.step)
-            assessment = self.perception_agent.assess(obs.step, diag, trigger_reason)
-            plan_res = self.planner_agent.plan(self.wm, self.committed_actions, current_step=obs.step)
-            chosen: Optional[FirebreakAction] = plan_res["chosen_eval"].action
-            if chosen is not None and all(a.name != chosen.name for a in self.committed_actions):
-                self.committed_actions.append(chosen)
+            used_km = sum(a.length_km for a in self.committed_actions)
+            rem_km = max(0.0, self.max_total_length_km - used_km)
+            if len(self.committed_actions) < self.max_actions and rem_km > 0.5:
+                assessment = self.perception_agent.assess(obs.step, diag, trigger_reason)
+                plan_res = self.planner_agent.plan(
+                    self.wm, self.committed_actions, current_step=obs.step, remaining_total_km=rem_km
+                )
+                chosen: Optional[FirebreakAction] = plan_res["chosen_eval"].action
+                if chosen is not None and all(a.name != chosen.name for a in self.committed_actions):
+                    self.committed_actions.append(chosen)
 
-            packet = self.downlink_agent.build_packet(obs.step, assessment, plan_res)
-            self.packets.append(packet)
-            downlink_bytes = int(packet["payload_bytes"])
-            wm_plan_ms = float(plan_res["wm_plan_ms"])
-            llm_total_ms = float(assessment["est_jetson_ms"] + plan_res["llm_plan_ms"])
+                packet = self.downlink_agent.build_packet(obs.step, assessment, plan_res)
+                self.packets.append(packet)
+                downlink_bytes = int(packet["payload_bytes"])
+                wm_plan_ms = float(plan_res["wm_plan_ms"])
+                llm_total_ms = float(assessment["est_jetson_ms"] + plan_res["llm_plan_ms"])
+            else:
+                woke_system2 = False
+                trigger_reason = None
 
         return {
             "step": obs.step,

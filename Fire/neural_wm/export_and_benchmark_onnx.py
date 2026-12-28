@@ -39,10 +39,11 @@ def main() -> None:
     smoke_mask = torch.zeros(1, 1, 8, 8)
     action_eff = torch.zeros(1, 2, 64, 64)
     wind_vec = torch.tensor([[0.85, 0.72, -0.69]], dtype=torch.float32)
+    has_prior = torch.tensor([1.0], dtype=torch.float32)
 
     fp32_path = os.path.join(args.out_dir, "satfire_wm_fp32.onnx")
     export_kwargs = {
-        "input_names": ["h_prev", "mu_prior_prev", "logvar_prior_prev", "static_ctx", "goes_obs", "smoke_mask", "action_eff", "wind_vec"],
+        "input_names": ["h_prev", "mu_prior_prev", "logvar_prior_prev", "static_ctx", "goes_obs", "smoke_mask", "action_eff", "wind_vec", "has_prior"],
         "output_names": ["h_next", "mu_prior_next", "logvar_prior_next", "active_prob", "burned_prob", "goes_pred", "surprise"],
         "opset_version": 17,
     }
@@ -51,7 +52,7 @@ def main() -> None:
 
     torch.onnx.export(
         wrapper,
-        (h_prev, mu_p, lv_p, static_ctx, goes_obs, smoke_mask, action_eff, wind_vec),
+        (h_prev, mu_p, lv_p, static_ctx, goes_obs, smoke_mask, action_eff, wind_vec, has_prior),
         fp32_path,
         **export_kwargs,
     )
@@ -80,6 +81,7 @@ def main() -> None:
         "smoke_mask": smoke_mask.numpy(),
         "action_eff": action_eff.numpy(),
         "wind_vec": wind_vec.numpy(),
+        "has_prior": has_prior.numpy(),
     }
     for _ in range(5):
         sess.run(None, feed)

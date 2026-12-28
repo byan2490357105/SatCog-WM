@@ -448,6 +448,7 @@ class ContinuousWildfirePhysics:
         self.reaction_intensity_kw_m2 = np.zeros((self.n, self.n), dtype=np.float32)
         self.last_surprise_st = 0.25
         self.last_goes_8x8 = np.zeros((8, 8), dtype=np.float32)
+        self.last_smoke_8x8 = np.zeros((8, 8), dtype=np.float32)
         self.last_smoke_pct = 0.0
         self.history: List[Dict[str, float]] = []
 
@@ -706,12 +707,8 @@ class ContinuousWildfirePhysics:
 
         self._advance_3d_particles(wind_mph, wr, wc)
 
-        # Compute coarse 8x8 GOES thermal view + smoke occlusion + surprise proxy.
+        # Compute smoke occlusion first, then smoke-attenuated 8x8 GOES thermal view & uncheated innovation.
         prev_goes = self.last_goes_8x8.copy()
-        blurred = gaussian_filter(np.clip((self.temp_k - 310.0) / 700.0, 0.0, 1.0), sigma=2.2)
-        f = self.n // 8
-        self.last_goes_8x8 = blurred.reshape(8, f, 8, f).mean(axis=(1, 3)).astype(np.float32)
-
         smoke_grid = np.zeros((self.n, self.n), dtype=bool)
         for sp in self.smoke_parcels:
             ri, ci = int(round(sp.r)), int(round(sp.c))
@@ -720,9 +717,19 @@ class ContinuousWildfirePhysics:
         smoke_grid = binary_dilation(smoke_grid, iterations=2)
         self.last_smoke_pct = float(smoke_grid.mean() * 100.0)
 
-        innov = float(np.mean(np.abs(self.last_goes_8x8 - prev_goes)) * 22.0)
-        wind_shock = 1.15 if 45.0 <= self.step_idx * self.dt_min <= 60.0 else 0.0
-        self.last_surprise_st = float(np.clip(0.35 + innov + wind_shock, 0.1, 4.5))
+        f = self.n // 8
+        self.last_smoke_8x8 = (smoke_grid.reshape(8, f, 8, f).mean(axis=(1, 3)) > 0.45).astype(np.float32)
+
+        blurred = gaussian_filter(np.clip((self.temp_k - 310.0) / 700.0, 0.0, 1.0), sigma=2.2)
+        attenuated = np.where(smoke_grid, blurred * 0.25, blurred)
+        self.last_goes_8x8 = attenuated.reshape(8, f, 8, f).mean(axis=(1, 3)).astype(np.float32)
+
+        unocc = self.last_smoke_8x8 < 0.5
+        if np.any(unocc):
+            innov = float(np.mean(np.abs(self.last_goes_8x8 - prev_goes)[unocc]) * 25.0)
+        else:
+            innov = 0.0
+        self.last_surprise_st = float(np.clip(0.25 + innov, 0.1, 4.5))
 
         self.step_idx += 1
         metrics = self.get_metrics(wind_mph)

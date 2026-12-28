@@ -7,7 +7,12 @@ from .california_sim import (
     rasterize_polyline,
 )
 from .satellite_sensor import SatelliteDegradationOperator, SatelliteObservation
-from .world_model import EdgeLatentWorldModel, PlanEvaluation
+from .world_model import (
+    EdgeLatentWorldModel,
+    GroundSensorNetwork,
+    GroundSensorObservation,
+    PlanEvaluation,
+)
 from .edge_agents import (
     LocalEdgeSLMBackend,
     OllamaEdgeLLMBackend,
@@ -23,6 +28,8 @@ __all__ = [
     "SatelliteDegradationOperator",
     "SatelliteObservation",
     "EdgeLatentWorldModel",
+    "GroundSensorNetwork",
+    "GroundSensorObservation",
     "PlanEvaluation",
     "LocalEdgeSLMBackend",
     "OllamaEdgeLLMBackend",

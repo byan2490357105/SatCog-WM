@@ -35,35 +35,55 @@ def run_baseline_no_intervention(landscape: CaliforniaLandscape, n_steps: int, s
     return {"env": env, "history": history}
 
 
-def run_baseline_ground_latency(landscape: CaliforniaLandscape, n_steps: int, seed: int) -> Dict:
-    """Traditional ground-loop: 45-min (3-step) downlink+processing delay & myopic narrow line."""
+def run_baseline_ground_latency(
+    landscape: CaliforniaLandscape,
+    n_steps: int,
+    seed: int,
+    delay_steps: int = 6,
+) -> Dict:
+    """Traditional ground-loop: identical World Model & budget, but subject to EO downlink+processing latency."""
     env = CaliforniaWildfireEnv(landscape, seed=seed)
     sensor = SatelliteDegradationOperator(fine_size=landscape.size, seed=seed + 10)
+    wm = EdgeLatentWorldModel(landscape, n_particles=16, seed=seed + 20)
+    satellite = OnBoardDualBrainSatellite(
+        wm,
+        llm_backend=LocalEdgeSLMBackend(),
+        surprise_threshold=1.35,
+        max_total_length_km=18.0,
+        max_actions=2,
+    )
     history = [env.get_metrics(35.0)]
     total_raw_bytes = 0
+    delayed_queue: List[tuple[int, FirebreakAction]] = []
 
     for t in range(n_steps):
         mph, wr, wc = santa_ana_wind_schedule(t)
         obs = sensor.observe(env.active_fire, env.intensity, (wr, wc), step=t)
         total_raw_bytes += obs.raw_frame_bytes
-        # Ground center receives raw image at t=0, processes, and uploads narrow close-in line at t=3.
-        if t == 3:
-            env.add_action(
-                FirebreakAction(
-                    name="Ground_Myopic_Narrow_50m",
-                    points=[(18, 36), (34, 48)],
-                    width_cells=1,
-                    issued_step=3,
-                    lead_time_steps=1,
-                    rationale="Delayed ground-dispatched narrow dozer line.",
+        satellite.process_satellite_frame(obs)
+
+        for act in satellite.committed_actions:
+            if all(a.name != act.name for _, a in delayed_queue) and all(a.name != act.name for a in env.actions):
+                delayed_act = FirebreakAction(
+                    name=act.name,
+                    points=act.points,
+                    width_cells=act.width_cells,
+                    issued_step=t + delay_steps,
+                    lead_time_steps=act.lead_time_steps,
+                    rationale=f"Delayed ground-loop dispatch (+{delay_steps * 15} min).",
                 )
-            )
+                delayed_queue.append((t + delay_steps, delayed_act))
+
+        for ready_t, d_act in delayed_queue:
+            if t == ready_t and all(a.name != d_act.name for a in env.actions):
+                env.add_action(d_act)
         history.append(env.step())
 
     return {
         "env": env,
         "history": history,
         "downlink_mb": total_raw_bytes / (1024.0 * 1024.0),
+        "delay_min": delay_steps * 15,
     }
 
 
@@ -78,7 +98,13 @@ def run_satfire_dual_brain(
     sensor = SatelliteDegradationOperator(fine_size=landscape.size, seed=seed + 10)
     wm = EdgeLatentWorldModel(landscape, n_particles=16, seed=seed + 20)
     backend = OllamaEdgeLLMBackend(model_name=ollama_model) if use_ollama else LocalEdgeSLMBackend()
-    satellite = OnBoardDualBrainSatellite(wm, llm_backend=backend, surprise_threshold=1.35)
+    satellite = OnBoardDualBrainSatellite(
+        wm,
+        llm_backend=backend,
+        surprise_threshold=1.35,
+        max_total_length_km=18.0,
+        max_actions=2,
+    )
     profiler = SatelliteSWaPProfiler(sys2_model_label=backend.model_name, sys2_vram_gb=backend.vram_gb)
 
     history = [env.get_metrics(35.0)]
@@ -145,7 +171,7 @@ def save_visualization(
     ax.imshow(np.ma.masked_where(~g_env.burned, g_env.burned), cmap="autumn", alpha=0.65)
     ax.imshow(np.ma.masked_where(~g_env.constructed_mask, g_env.constructed_mask), cmap="Greens", alpha=0.9)
     ax.set_title(
-        f"Ground-Latency Heuristic (45m Delay)\nProtected WUI: {ground['history'][-1]['protected_wui_pct']:.1f}% | "
+        f"Ground-Loop Delayed ({ground.get('delay_min', 90)}m Delay)\nProtected WUI: {ground['history'][-1]['protected_wui_pct']:.1f}% | "
         f"Burned: {ground['history'][-1]['burned_area_km2']:.1f} km2",
         fontsize=10,
     )
@@ -210,6 +236,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="SatFire-WM California On-Board Dual-Brain Demo")
     parser.add_argument("--steps", type=int, default=16, help="Number of 15-min GOES steps (default: 16 = 4h)")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--ground-delay-steps", type=int, default=6, help="Ground-loop latency in 15-min steps (default: 6 = 90 min)")
     parser.add_argument("--use-ollama", action="store_true", help="Use live local Ollama Edge LLM if running")
     parser.add_argument("--ollama-model", type=str, default="qwen2.5:1.5b")
     args = parser.parse_args()
@@ -218,7 +245,7 @@ def main() -> None:
     landscape = CaliforniaLandscape(size=64)
 
     no_int = run_baseline_no_intervention(landscape, args.steps, args.seed)
-    ground = run_baseline_ground_latency(landscape, args.steps, args.seed)
+    ground = run_baseline_ground_latency(landscape, args.steps, args.seed, delay_steps=args.ground_delay_steps)
     satfire = run_satfire_dual_brain(
         landscape, args.steps, args.seed, use_ollama=args.use_ollama, ollama_model=args.ollama_model
     )
