@@ -151,10 +151,17 @@ class OnnxDeployedWorldModel:
         else:
             self.sess = ort.InferenceSession(str(self.onnx_path), providers=["CPUExecutionProvider"])
 
+        in_map = {inp.name: inp for inp in self.sess.get_inputs()}
+        self._has_burn_mem = "burn_logit_prev" in in_map
+        w_shape = in_map["wind_vec"].shape if "wind_vec" in in_map else (1, 3)
+        self._wind_dim = int(w_shape[-1]) if isinstance(w_shape[-1], int) else 3
+
         self.static_ctx = _terrain_to_static_ctx(terrain)
         self.h = np.zeros((1, 96, self.n // 4, self.n // 4), dtype=np.float32)
         self.mu_p = np.zeros((1, 64, self.n // 4, self.n // 4), dtype=np.float32)
         self.lv_p = np.zeros((1, 64, self.n // 4, self.n // 4), dtype=np.float32)
+        self.burn_logit_mem = np.full((1, 1, self.n, self.n), -6.0, dtype=np.float32)
+        self._last_burn_mem_out = self.burn_logit_mem.copy()
         self.has_prior = False
 
         self.est_wind_mph = 35.0
@@ -173,6 +180,10 @@ class OnnxDeployedWorldModel:
             c0, c1 = max(0, c - half), min(self.n, c + half + 1)
             self.wm_fb_mask[r0:r1, c0:c1] = True
 
+    def _format_wind(self, wind_mph: float, wr: float, wc: float) -> np.ndarray:
+        base = [wind_mph / 100.0, wr, wc, 0.70, float(self.terrain.moisture.mean()) * 10.0, 0.0, 0.85]
+        return np.array([base[: self._wind_dim]], dtype=np.float32)
+
     def _run_step(
         self,
         h: np.ndarray,
@@ -184,8 +195,19 @@ class OnnxDeployedWorldModel:
         wind_vec: np.ndarray,
         has_prior_flag: float,
         record_latency: bool = True,
+        burn_mem: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
         act = np.stack([fb_mask_f32, fb_mask_f32 * 0.5], axis=0)[None, ...].astype(np.float32)
+        if wind_vec.shape[-1] != self._wind_dim:
+            w_arr = np.zeros((wind_vec.shape[0], self._wind_dim), dtype=np.float32)
+            k = min(self._wind_dim, wind_vec.shape[-1])
+            w_arr[:, :k] = wind_vec[:, :k]
+            if self._wind_dim > k:
+                defaults = np.array([0.70, float(self.terrain.moisture.mean()) * 10.0, 0.0, 0.85], dtype=np.float32)
+                w_arr[:, k:] = defaults[: self._wind_dim - k]
+        else:
+            w_arr = wind_vec.astype(np.float32)
+
         feed = {
             "h_prev": h,
             "mu_prior_prev": mu_p,
@@ -194,15 +216,19 @@ class OnnxDeployedWorldModel:
             "goes_obs": goes_8x8[None, None, ...].astype(np.float32),
             "smoke_mask": smoke_8x8[None, None, ...].astype(np.float32),
             "action_eff": act,
-            "wind_vec": wind_vec.astype(np.float32),
+            "wind_vec": w_arr,
             "has_prior": np.array([has_prior_flag], dtype=np.float32),
         }
+        if self._has_burn_mem:
+            feed["burn_logit_prev"] = burn_mem if burn_mem is not None else self.burn_logit_mem
         t0 = time.perf_counter()
         outs = self.sess.run(None, feed)
         dt_ms = (time.perf_counter() - t0) * 1000.0
         if record_latency:
             self.latencies_ms.append(dt_ms)
-        h_next, mu_next, lv_next, active_p, burned_p, goes_pred, surprise = outs
+        h_next, mu_next, lv_next, active_p, burned_p, goes_pred, surprise = outs[:7]
+        if len(outs) > 7:
+            self._last_burn_mem_out = outs[7]
         return h_next, mu_next, lv_next, active_p[0, 0], burned_p[0, 0], goes_pred[0, 0], float(surprise[0])
 
     def assimilate_goes(
@@ -212,12 +238,13 @@ class OnnxDeployedWorldModel:
         built_fb_mask: Optional[np.ndarray] = None,
     ) -> Tuple[float, float, float]:
         fb_f = (built_fb_mask if built_fb_mask is not None else self.wm_fb_mask).astype(np.float32)
-        wind_vec = np.array([[self.est_wind_mph / 100.0, self.est_wr, self.est_wc]], dtype=np.float32)
+        wind_vec = self._format_wind(self.est_wind_mph, self.est_wr, self.est_wc)
         first = not self.has_prior
         h_n, mu_n, lv_n, act_p, burn_p, goes_pred, raw_kl = self._run_step(
-            self.h, self.mu_p, self.lv_p, goes_8x8, smoke_8x8, fb_f, wind_vec, 0.0 if first else 1.0
+            self.h, self.mu_p, self.lv_p, goes_8x8, smoke_8x8, fb_f, wind_vec, 0.0 if first else 1.0, burn_mem=self.burn_logit_mem
         )
         self.h, self.mu_p, self.lv_p = h_n, mu_n, lv_n
+        self.burn_logit_mem = self._last_burn_mem_out.copy()
         self.has_prior = True
         self.last_active_prob = act_p
         self.last_burned_prob = burn_p
@@ -246,16 +273,17 @@ class OnnxDeployedWorldModel:
 
     def forecast_overlay(self, lookahead_steps: int = 5) -> Dict[str, Any]:
         """Roll out real ONNX prior open-loop for +30m forecast overlay."""
-        h, mu, lv = self.h.copy(), self.mu_p.copy(), self.lv_p.copy()
+        h, mu, lv, bm = self.h.copy(), self.mu_p.copy(), self.lv_p.copy(), self.burn_logit_mem.copy()
         fb_f = self.wm_fb_mask.astype(np.float32)
-        wind_vec = np.array([[self.est_wind_mph / 100.0, self.est_wr, self.est_wc]], dtype=np.float32)
+        wind_vec = self._format_wind(self.est_wind_mph, self.est_wr, self.est_wc)
         zeros_goes = np.zeros((8, 8), dtype=np.float32)
         ones_smoke = np.ones((8, 8), dtype=np.float32)
         fut_burn = self.last_burned_prob
         for _ in range(max(1, lookahead_steps)):
             h, mu, lv, _, fut_burn, _, _ = self._run_step(
-                h, mu, lv, zeros_goes, ones_smoke, fb_f, wind_vec, 1.0, record_latency=False
+                h, mu, lv, zeros_goes, ones_smoke, fb_f, wind_vec, 1.0, record_latency=False, burn_mem=bm
             )
+            bm = self._last_burn_mem_out.copy()
         f = self.n // 16
         wm_16x16 = [round(float(x), 2) for x in fut_burn.reshape(16, f, 16, f).mean(axis=(1, 3)).ravel()]
         front_mask = (fut_burn >= 0.35) & (self.last_burned_prob < 0.35) & (~self.wm_fb_mask)
@@ -280,7 +308,7 @@ class OnnxDeployedWorldModel:
         ]
         zeros_goes = np.zeros((8, 8), dtype=np.float32)
         ones_smoke = np.ones((8, 8), dtype=np.float32)
-        wind_vec = np.array([[0.85, 0.71, -0.70]], dtype=np.float32)
+        wind_vec = self._format_wind(85.0, 0.71, -0.70)
 
         neural_results: List[Tuple[float, str, List[Tuple[int, int]], int, float]] = []
         for name, pts, width in candidates:
@@ -292,12 +320,13 @@ class OnnxDeployedWorldModel:
                 c0, c1 = max(0, c - half), min(self.n, c + half + 1)
                 fb[r0:r1, c0:c1] = True
             fb_f = fb.astype(np.float32)
-            h, mu, lv = self.h.copy(), self.mu_p.copy(), self.lv_p.copy()
+            h, mu, lv, bm = self.h.copy(), self.mu_p.copy(), self.lv_p.copy(), self.burn_logit_mem.copy()
             fut_burn = self.last_burned_prob
             for _ in range(8):
                 h, mu, lv, _, fut_burn, _, _ = self._run_step(
-                    h, mu, lv, zeros_goes, ones_smoke, fb_f, wind_vec, 1.0, record_latency=False
+                    h, mu, lv, zeros_goes, ones_smoke, fb_f, wind_vec, 1.0, record_latency=False, burn_mem=bm
                 )
+                bm = self._last_burn_mem_out.copy()
             wui_loss = float((fut_burn * self.terrain.wui_value).sum() * 100.0)
             len_km = sum(np.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts[:-1], pts[1:])) * (self.dx / 1000.0)
             score = wui_loss + 0.15 * len_km

@@ -115,21 +115,30 @@ def rollout_open_loop_train(
     h = model.init_hidden(b_sz, ctx.device, spatial_size=ctx.shape[-1] // 4)
     z = torch.zeros(b_sz, model.latent_ch, ctx.shape[-1] // 4, ctx.shape[-1] // 4, device=ctx.device)
     prev_mu_p, prev_lv_p = None, None
+    burn_logit_mem = model.init_burn_logit(b_sz, ctx.device, ctx.shape[-2], ctx.shape[-1])
     for t in range(min(prefix_steps, t_len - 1)):
         mu_q, _ = model.encoder.encode_obs(h, s16, g_prefix[:, t], s_prefix[:, t])
         obs_vis = 1.0 - torch.nn.functional.interpolate(s_prefix[:, t], size=mu_q.shape[-2:], mode="nearest")
         if t == 0 or prev_mu_p is None:
             z = mu_q
+            prev_burn_prob = torch.zeros_like(burn_logit_mem)
         else:
             k_g = torch.sigmoid(model.kalman_gate(torch.cat([obs_vis, h], dim=1))) * obs_vis
             z = k_g * mu_q + (1.0 - k_g) * prev_mu_p
+            prev_burn_prob = torch.sigmoid(burn_logit_mem)
+        _, raw_burn_l, _ = model.probe(h, z, ctx, s32, g_prefix[:, t], s_prefix[:, t], prev_burn_prob)
+        burn_logit_mem = raw_burn_l if t == 0 else (burn_logit_mem + torch.nn.functional.softplus(raw_burn_l - burn_logit_mem))
         h, prev_mu_p, prev_lv_p = model.transition(h, z, s16, a_seq[:, t], w_seq[:, t])
 
     burn_logits = []
     for t in range(prefix_steps, t_len):
         h, mu_p, _ = model.transition(h, z, s16, a_seq[:, t], w_seq[:, t])
         z = mu_p
-        _, burn_l, _ = model.probe(h, z, ctx, s32)
+        _, raw_burn_l, _ = model.probe(
+            h, z, ctx, s32, goes_obs=None, smoke_mask=None, prev_burn_prob=torch.sigmoid(burn_logit_mem)
+        )
+        burn_l = burn_logit_mem + torch.nn.functional.softplus(raw_burn_l - burn_logit_mem)
+        burn_logit_mem = burn_l
         burn_logits.append(burn_l)
     return torch.stack(burn_logits, dim=1)
 
@@ -222,8 +231,10 @@ def export_causal_onnx(
         goes_obs = torch.rand(1, 1, 8, 8)
         smoke_mask = torch.zeros(1, 1, 8, 8)
         action_eff = torch.zeros(1, 2, 64, 64)
-        wind_vec = torch.tensor([[0.85, 0.71, -0.70]], dtype=torch.float32)
+        wind_vec = torch.zeros(1, model.wind_dim, dtype=torch.float32)
+        wind_vec[0, :3] = torch.tensor([0.85, 0.71, -0.70])
         has_prior = torch.tensor([1.0], dtype=torch.float32)
+        burn_logit_prev = torch.full((1, 1, 64, 64), -6.0, dtype=torch.float32)
 
         fp32_path = out_dir / "satfire_wm_causal_fp32.onnx"
         export_kwargs: Dict[str, object] = {
@@ -237,6 +248,7 @@ def export_causal_onnx(
                 "action_eff",
                 "wind_vec",
                 "has_prior",
+                "burn_logit_prev",
             ],
             "output_names": [
                 "h_next",
@@ -246,6 +258,7 @@ def export_causal_onnx(
                 "burned_prob",
                 "goes_pred",
                 "surprise",
+                "burn_logit_next",
             ],
             "opset_version": 17,
         }
@@ -254,7 +267,7 @@ def export_causal_onnx(
 
         torch.onnx.export(
             wrapper,
-            (h_prev, mu_p, lv_p, static_ctx, goes_obs, smoke_mask, action_eff, wind_vec, has_prior),
+            (h_prev, mu_p, lv_p, static_ctx, goes_obs, smoke_mask, action_eff, wind_vec, has_prior, burn_logit_prev),
             str(fp32_path),
             **export_kwargs,
         )
@@ -285,6 +298,7 @@ def export_causal_onnx(
             "action_eff": action_eff.numpy(),
             "wind_vec": wind_vec.numpy(),
             "has_prior": has_prior.numpy(),
+            "burn_logit_prev": burn_logit_prev.numpy(),
         }
         for _ in range(5):
             sess.run(None, feed)
@@ -411,7 +425,9 @@ def run_neural_closed_loop_episode(
     static_ctx = torch.from_numpy(terrain_to_static_ctx(terrain))[None, ...].to(device)
     wui_t = torch.from_numpy(terrain.wui_value.astype(np.float32))[None, ...].to(device)
     _, s16 = model.encoder.encode_static(static_ctx)
+    s32, _ = model.encoder.encode_static(static_ctx)
     h = model.init_hidden(1, device, spatial_size=n // 4)
+    burn_logit_mem = model.init_burn_logit(1, device, n, n)
     prev_mu_p, prev_lv_p = None, None
     est_wind = torch.tensor([[0.35, 0.71, -0.70]], dtype=torch.float32, device=device)
 
@@ -435,10 +451,14 @@ def run_neural_closed_loop_episode(
             if prev_mu_p is None or prev_lv_p is None:
                 z_t = mu_q
                 surp_val = 0.25
+                prev_bp = torch.zeros_like(burn_logit_mem)
             else:
                 k_g = torch.sigmoid(model.kalman_gate(torch.cat([obs_vis, h], dim=1))) * obs_vis
                 z_t = k_g * mu_q + (1.0 - k_g) * prev_mu_p
                 surp_val = float(model.compute_surprise(mu_q, lv_q, prev_mu_p, prev_lv_p, obs_vis=obs_vis).item())
+                prev_bp = torch.sigmoid(burn_logit_mem)
+            _, raw_bl, _ = model.probe(h, z_t, static_ctx, s32, goes_t, smoke_t, prev_bp)
+            burn_logit_mem = raw_bl if prev_mu_p is None else (burn_logit_mem + torch.nn.functional.softplus(raw_bl - burn_logit_mem))
 
             surprise_trace.append(round(surp_val, 4))
             if step == 0:
@@ -459,7 +479,7 @@ def run_neural_closed_loop_episode(
                 }
                 wind_seq = est_wind.unsqueeze(1).repeat(1, horizon, 1)
                 scores = model.evaluate_counterfactual_policy(
-                    h, z_t, static_ctx, wui_t, cand_tensors, wind_seq, n_samples=16
+                    h, z_t, static_ctx, wui_t, cand_tensors, wind_seq, n_samples=16, burn_logit_init=burn_logit_mem
                 )
                 best_name = min(scores.keys(), key=lambda k: scores[k]["score"])
                 selected_line = best_name

@@ -48,9 +48,9 @@ class ListDataset(Dataset):
 
 
 class UNet2DBaseline(nn.Module):
-    """Standard 2D U-Net baseline taking [static(5), goes_up(1), smoke_up(1), wind(3)] -> [active, burned]."""
+    """Standard 2D U-Net baseline taking [static(5), goes_up(1), smoke_up(1), weather(wind_dim)] -> [active, burned]."""
 
-    def __init__(self, in_ch: int = 10, base: int = 32) -> None:
+    def __init__(self, in_ch: int = 14, base: int = 32) -> None:
         super().__init__()
         self.enc1 = nn.Sequential(ConvBlock(in_ch, base), ConvBlock(base, base))
         self.enc2 = nn.Sequential(nn.MaxPool2d(2), ConvBlock(base, base * 2), ConvBlock(base * 2, base * 2))
@@ -76,7 +76,7 @@ class UNet2DBaseline(nn.Module):
         for step in range(t):
             g_up = F.interpolate(goes_seq[:, step], size=(h, w), mode="bilinear", align_corners=False)
             s_up = F.interpolate(smoke_seq[:, step], size=(h, w), mode="nearest")
-            w_map = wind_seq[:, step].view(b, 3, 1, 1).expand(-1, -1, h, w)
+            w_map = wind_seq[:, step].view(b, -1, 1, 1).expand(-1, -1, h, w)
             x = torch.cat([static_ctx, g_up, s_up, w_map], dim=1)
             e1 = self.enc1(x)
             e2 = self.enc2(e1)
@@ -92,7 +92,7 @@ class UNet2DBaseline(nn.Module):
 class ConvLSTMBaseline(nn.Module):
     """Standard spatial ConvLSTM baseline without occlusion-gated FiLM or Kalman fusion."""
 
-    def __init__(self, in_ch: int = 10, hid: int = 96) -> None:
+    def __init__(self, in_ch: int = 14, hid: int = 96) -> None:
         super().__init__()
         self.hid = hid
         self.stem = nn.Sequential(ConvBlock(in_ch, 48, stride=2), ConvBlock(48, 64, stride=2))
@@ -123,7 +123,7 @@ class ConvLSTMBaseline(nn.Module):
         for step in range(t):
             g_up = F.interpolate(goes_seq[:, step], size=(h, w), mode="bilinear", align_corners=False)
             s_up = F.interpolate(smoke_seq[:, step], size=(h, w), mode="nearest")
-            w_map = wind_seq[:, step].view(b, 3, 1, 1).expand(-1, -1, h, w)
+            w_map = wind_seq[:, step].view(b, -1, 1, 1).expand(-1, -1, h, w)
             feat = self.stem(torch.cat([static_ctx, g_up, s_up, w_map], dim=1))
             i_g, f_g, o_g, g_g = torch.chunk(self.gates(torch.cat([feat, h_state], dim=1)), 4, dim=1)
             c_state = torch.sigmoid(f_g) * c_state + torch.sigmoid(i_g) * torch.tanh(g_g)
@@ -137,7 +137,7 @@ class ConvLSTMBaseline(nn.Module):
 class UTAEBaseline(nn.Module):
     """UTAE (Garnot & Landrieu, ICCV 2021) with causal L-TAE temporal attention & multi-scale skips."""
 
-    def __init__(self, in_ch: int = 10, n_heads: int = 4, base_ch: int = 32) -> None:
+    def __init__(self, in_ch: int = 14, n_heads: int = 4, base_ch: int = 32) -> None:
         super().__init__()
         self.n_heads = n_heads
         c1, c2, c3 = base_ch, base_ch * 2, base_ch * 3
@@ -174,7 +174,7 @@ class UTAEBaseline(nn.Module):
         for step in range(t):
             g_up = F.interpolate(goes_seq[:, step], size=(h, w), mode="bilinear", align_corners=False)
             s_up = F.interpolate(smoke_seq[:, step], size=(h, w), mode="nearest")
-            w_map = wind_seq[:, step].view(b, 3, 1, 1).expand(-1, -1, h, w)
+            w_map = wind_seq[:, step].view(b, -1, 1, 1).expand(-1, -1, h, w)
             x = torch.cat([static_ctx, g_up, s_up, w_map], dim=1)
             e1 = self.enc1(x)
             e2 = self.enc2(e1)
@@ -247,7 +247,7 @@ class CausalGSTABlock(nn.Module):
 class SimVPBaseline(nn.Module):
     """SimVP (Gao et al., CVPR 2022 / TPAMI 2025) causal spatio-temporal translator baseline."""
 
-    def __init__(self, in_ch: int = 10, hid: int = 96) -> None:
+    def __init__(self, in_ch: int = 14, hid: int = 96) -> None:
         super().__init__()
         self.enc1 = ConvBlock(in_ch, 48, stride=2)
         self.enc2 = ConvBlock(48, hid, stride=2)
@@ -277,7 +277,7 @@ class SimVPBaseline(nn.Module):
         for step in range(t):
             g_up = F.interpolate(goes_seq[:, step], size=(h, w), mode="bilinear", align_corners=False)
             s_up = F.interpolate(smoke_seq[:, step], size=(h, w), mode="nearest")
-            w_map = wind_seq[:, step].view(b, 3, 1, 1).expand(-1, -1, h, w)
+            w_map = wind_seq[:, step].view(b, -1, 1, 1).expand(-1, -1, h, w)
             e1 = self.enc1(torch.cat([static_ctx, g_up, s_up, w_map], dim=1))
             e2 = self.enc2(e1)
             e1_seq.append(e1)
@@ -373,20 +373,32 @@ def apply_smoke_mask_eval(
     return goes_out, smoke_out
 
 
-def train_baseline(model: nn.Module, loader: DataLoader, epochs: int, device: torch.device, use_amp: bool) -> None:
+def _warmup_cosine_scheduler(opt: torch.optim.Optimizer, epochs: int, warmup: int = 2) -> torch.optim.lr_scheduler.LambdaLR:
+    def _lr_fn(ep_idx: int) -> float:
+        if ep_idx < warmup:
+            return float(ep_idx + 1) / float(max(1, warmup))
+        progress = float(ep_idx - warmup) / float(max(1, epochs - warmup))
+        return max(0.05, 0.5 * (1.0 + math.cos(math.pi * progress)))
+
+    return torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=_lr_fn)
+
+
+def train_baseline(model: nn.Module, loader: DataLoader, epochs: int, device: torch.device, use_amp: bool, lr: float = 7e-4) -> None:
     model.to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=4e-4, weight_decay=1e-4)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    sched = _warmup_cosine_scheduler(opt, epochs, warmup=2)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp and device.type == "cuda")
     for ep in range(1, epochs + 1):
         model.train()
         tot = 0.0
         for batch in loader:
-            static_ctx = batch["static_ctx"].to(device)
-            goes_seq, smoke_seq = apply_blind_gap_aug(batch["goes_seq"].to(device), batch["smoke_seq"].to(device))
-            wind_seq = batch["wind_seq"].to(device)
-            active_gt = batch["active_gt"].to(device)
-            burned_gt = batch["burned_gt"].to(device)
+            static_ctx = batch["static_ctx"].to(device, non_blocking=True)
+            goes_seq, smoke_seq = apply_blind_gap_aug(
+                batch["goes_seq"].to(device, non_blocking=True), batch["smoke_seq"].to(device, non_blocking=True)
+            )
+            wind_seq = batch["wind_seq"].to(device, non_blocking=True)
+            active_gt = batch["active_gt"].to(device, non_blocking=True)
+            burned_gt = batch["burned_gt"].to(device, non_blocking=True)
 
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=use_amp and device.type == "cuda"):
@@ -403,29 +415,32 @@ def train_baseline(model: nn.Module, loader: DataLoader, epochs: int, device: to
             print(f"  [{model.__class__.__name__}] Epoch {ep:02d}/{epochs} | Loss={tot / max(1, len(loader)):.4f}")
 
 
-def train_satfire(model: SatFireJEPAWorldModel, loader: DataLoader, epochs: int, device: torch.device, use_amp: bool, zero_smoke: bool = False) -> None:
+def train_satfire(model: SatFireJEPAWorldModel, loader: DataLoader, epochs: int, device: torch.device, use_amp: bool, zero_smoke: bool = False, lr: float = 7e-4) -> None:
     model.to(device)
     crit = SatFireJEPALoss()
-    opt = torch.optim.AdamW(model.parameters(), lr=4e-4, weight_decay=1e-4)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    sched = _warmup_cosine_scheduler(opt, epochs, warmup=2)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp and device.type == "cuda")
     for ep in range(1, epochs + 1):
         model.train()
         tot = 0.0
+        aux_scale = min(1.0, ep / 5.0)
         for batch in loader:
-            static_ctx = batch["static_ctx"].to(device)
-            goes_seq, smoke_aug = apply_blind_gap_aug(batch["goes_seq"].to(device), batch["smoke_seq"].to(device))
+            static_ctx = batch["static_ctx"].to(device, non_blocking=True)
+            goes_seq, smoke_aug = apply_blind_gap_aug(
+                batch["goes_seq"].to(device, non_blocking=True), batch["smoke_seq"].to(device, non_blocking=True)
+            )
             smoke_seq = torch.zeros_like(smoke_aug) if zero_smoke else smoke_aug
             loss_smoke = None if zero_smoke else smoke_seq
-            action_seq = batch["action_seq"].to(device)
-            wind_seq = batch["wind_seq"].to(device)
-            active_gt = batch["active_gt"].to(device)
-            burned_gt = batch["burned_gt"].to(device)
+            action_seq = batch["action_seq"].to(device, non_blocking=True)
+            wind_seq = batch["wind_seq"].to(device, non_blocking=True)
+            active_gt = batch["active_gt"].to(device, non_blocking=True)
+            burned_gt = batch["burned_gt"].to(device, non_blocking=True)
 
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=use_amp and device.type == "cuda"):
                 out = model.forward_sequence(static_ctx, goes_seq, smoke_seq, action_seq, wind_seq)
-                loss, _ = crit(out, active_gt, burned_gt, goes_seq, smoke_mask=loss_smoke)
+                loss, _ = crit(out, active_gt, burned_gt, goes_seq, smoke_mask=loss_smoke, aux_scale=aux_scale)
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer=opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -597,7 +612,7 @@ def benchmark_onnx_retention(
         return None
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    wm_cpu = SatFireJEPAWorldModel(static_ch=5, latent_ch=64, hidden_ch=96).cpu().eval()
+    wm_cpu = SatFireJEPAWorldModel(static_ch=5, latent_ch=64, hidden_ch=96, wind_dim=model.wind_dim).cpu().eval()
     wm_cpu.load_state_dict(model.state_dict())
     wrapper = OnnxStepWrapper(wm_cpu).eval()
 
@@ -608,18 +623,20 @@ def benchmark_onnx_retention(
     g_d = torch.rand(1, 1, 8, 8)
     sm_d = torch.zeros(1, 1, 8, 8)
     ac_d = torch.zeros(1, 2, 64, 64)
-    wd_d = torch.tensor([[0.45, 0.7, -0.7]], dtype=torch.float32)
+    wd_d = torch.zeros(1, model.wind_dim, dtype=torch.float32)
+    wd_d[0, :3] = torch.tensor([0.45, 0.7, -0.7])
     hp_d = torch.tensor([1.0], dtype=torch.float32)
+    bl_d = torch.full((1, 1, 64, 64), -6.0, dtype=torch.float32)
 
     fp32_path = str(out_dir / "satfire_wm_fp32.onnx")
     export_kwargs: Dict[str, Any] = {
-        "input_names": ["h_prev", "mu_prior_prev", "logvar_prior_prev", "static_ctx", "goes_obs", "smoke_mask", "action_eff", "wind_vec", "has_prior"],
-        "output_names": ["h_next", "mu_prior_next", "logvar_prior_next", "active_prob", "burned_prob", "goes_pred", "surprise"],
+        "input_names": ["h_prev", "mu_prior_prev", "logvar_prior_prev", "static_ctx", "goes_obs", "smoke_mask", "action_eff", "wind_vec", "has_prior", "burn_logit_prev"],
+        "output_names": ["h_next", "mu_prior_next", "logvar_prior_next", "active_prob", "burned_prob", "goes_pred", "surprise", "burn_logit_next"],
         "opset_version": 17,
     }
     if "dynamo" in inspect.signature(torch.onnx.export).parameters:
         export_kwargs["dynamo"] = False
-    torch.onnx.export(wrapper, (h_d, mu_d, lv_d, st_d, g_d, sm_d, ac_d, wd_d, hp_d), fp32_path, **export_kwargs)
+    torch.onnx.export(wrapper, (h_d, mu_d, lv_d, st_d, g_d, sm_d, ac_d, wd_d, hp_d, bl_d), fp32_path, **export_kwargs)
 
     int8_path = str(out_dir / "satfire_wm_int8.onnx")
     quantize_dynamic(fp32_path, int8_path, weight_type=QuantType.QUInt8)
@@ -638,6 +655,7 @@ def benchmark_onnx_retention(
             h_p = np.zeros((1, 96, 16, 16), dtype=np.float32)
             mu_p = np.zeros((1, 64, 16, 16), dtype=np.float32)
             lv_p = np.zeros((1, 64, 16, 16), dtype=np.float32)
+            bl_p = np.full((1, 1, 64, 64), -6.0, dtype=np.float32)
             st_np = batch["static_ctx"].numpy()
             t_len = goes_m.shape[1]
             last_burn = None
@@ -652,8 +670,9 @@ def benchmark_onnx_retention(
                     "action_eff": batch["action_seq"][:, step].numpy(),
                     "wind_vec": batch["wind_seq"][:, step].numpy(),
                     "has_prior": np.array([0.0 if step == 0 else 1.0], dtype=np.float32),
+                    "burn_logit_prev": bl_p,
                 }
-                h_p, mu_p, lv_p, _, burn_p, _, _ = sess.run(None, feed)
+                h_p, mu_p, lv_p, _, burn_p, _, _, bl_p = sess.run(None, feed)
                 n_frames += 1
                 pred = (burn_p > 0.5).astype(np.float32)
                 gt = batch["burned_gt"][:, step].numpy()
@@ -879,11 +898,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seq-len", type=int, default=5)
     p.add_argument("--max-train", type=int, default=900)
     p.add_argument("--max-test", type=int, default=250)
-    p.add_argument("--epochs", type=int, default=20)
-    p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--epochs", type=int, default=28)
+    p.add_argument("--batch-size", type=int, default=48)
+    p.add_argument("--lr", type=float, default=7e-4)
     p.add_argument("--smoke-rate", type=float, default=0.35)
     p.add_argument("--seeds", type=str, default="42,123,2025")
     p.add_argument("--cache-file", type=str, default="")
+    p.add_argument("--only-cache", action="store_true", help="Build and save --cache-file then exit immediately")
     p.add_argument("--no-preload-ram", action="store_true")
     p.add_argument("--preload-workers", type=int, default=8)
     p.add_argument("--num-workers", type=int, default=2)
@@ -898,15 +919,21 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
         torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
     dl_workers = args.num_workers if (device.type == "cuda" and os.name != "nt") else 0
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
-    print(f"Running 7-Model WildfireSpreadTS Benchmark on {device} | seeds={seeds} | bs={args.batch_size}")
+    print(f"Running 7-Model WildfireSpreadTS Benchmark on {device} | seeds={seeds} | bs={args.batch_size} | lr={args.lr}")
 
     train_ds, test_clear_ds = load_or_build_datasets(args)
+    if args.only_cache:
+        print(f"Cache-only build finished ({len(train_ds)} train / {len(test_clear_ds)} test).")
+        return
+    wind_dim = int(train_ds[0]["wind_seq"].shape[-1])
+    in_ch = 7 + wind_dim
     clear_loader = DataLoader(
         test_clear_ds, batch_size=args.batch_size, shuffle=False, num_workers=dl_workers, pin_memory=(device.type == "cuda"), persistent_workers=(dl_workers > 0)
     )
-    print(f"Train windows: {len(train_ds)} | Test windows (2021): {len(test_clear_ds)}")
+    print(f"Train windows: {len(train_ds)} | Test windows (2021): {len(test_clear_ds)} | in_ch={in_ch}")
 
     clear_runs, smoke_runs, blind_runs, blind3_runs = [], [], [], []
     qual_preds: Dict[str, List[np.ndarray]] = {}
@@ -921,24 +948,24 @@ def main() -> None:
             train_ds, batch_size=args.batch_size, shuffle=True, num_workers=dl_workers, pin_memory=(device.type == "cuda"), persistent_workers=(dl_workers > 0)
         )
 
-        unet = UNet2DBaseline()
+        unet = UNet2DBaseline(in_ch=in_ch)
         if args.matched_params:
-            convlstm = ConvLSTMBaseline(hid=128)
-            utae = UTAEBaseline(base_ch=56)
-            simvp = SimVPBaseline(hid=160)
+            convlstm = ConvLSTMBaseline(in_ch=in_ch, hid=128)
+            utae = UTAEBaseline(in_ch=in_ch, base_ch=56)
+            simvp = SimVPBaseline(in_ch=in_ch, hid=160)
         else:
-            convlstm = ConvLSTMBaseline()
-            utae = UTAEBaseline()
-            simvp = SimVPBaseline()
-        satfire_nogate = SatFireJEPAWorldModel(static_ch=5, latent_ch=64, hidden_ch=96)
-        satfire_full = SatFireJEPAWorldModel(static_ch=5, latent_ch=64, hidden_ch=96)
+            convlstm = ConvLSTMBaseline(in_ch=in_ch)
+            utae = UTAEBaseline(in_ch=in_ch)
+            simvp = SimVPBaseline(in_ch=in_ch)
+        satfire_nogate = SatFireJEPAWorldModel(static_ch=5, latent_ch=64, hidden_ch=96, wind_dim=wind_dim)
+        satfire_full = SatFireJEPAWorldModel(static_ch=5, latent_ch=64, hidden_ch=96, wind_dim=wind_dim)
 
-        train_baseline(unet, train_loader, args.epochs, device, args.amp)
-        train_baseline(convlstm, train_loader, args.epochs, device, args.amp)
-        train_baseline(utae, train_loader, args.epochs, device, args.amp)
-        train_baseline(simvp, train_loader, args.epochs, device, args.amp)
-        train_satfire(satfire_nogate, train_loader, args.epochs, device, args.amp, zero_smoke=True)
-        train_satfire(satfire_full, train_loader, args.epochs, device, args.amp, zero_smoke=False)
+        train_baseline(unet, train_loader, args.epochs, device, args.amp, lr=args.lr)
+        train_baseline(convlstm, train_loader, args.epochs, device, args.amp, lr=args.lr)
+        train_baseline(utae, train_loader, args.epochs, device, args.amp, lr=args.lr)
+        train_baseline(simvp, train_loader, args.epochs, device, args.amp, lr=args.lr)
+        train_satfire(satfire_nogate, train_loader, args.epochs, device, args.amp, zero_smoke=True, lr=args.lr)
+        train_satfire(satfire_full, train_loader, args.epochs, device, args.amp, zero_smoke=False, lr=args.lr)
 
         models_spec = [
             ("Persistence", None, False, False),

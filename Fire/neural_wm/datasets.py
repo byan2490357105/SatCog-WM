@@ -128,14 +128,19 @@ class WildfireSpreadTSDataset(Dataset):
     # Official 23-channel indices verified on WildfireSpreadTS GeoTIFFs
     CH_M11 = 0
     CH_NDVI = 3
+    CH_PRECIP = 5
     CH_WIND_SPD = 6
     CH_WIND_DIR = 7
+    CH_TMAX = 9
     CH_ERC = 10
+    CH_HUMIDITY = 11
     CH_SLOPE = 12
     CH_ASPECT = 13
     CH_ELEV = 14
     CH_FCST_WIND_SPD = 18
     CH_FCST_WIND_DIR = 19
+    CH_FCST_TEMP = 20
+    CH_FCST_HUMIDITY = 21
     CH_ACTIVE_FIRE = 22
 
     def __init__(
@@ -280,8 +285,8 @@ class WildfireSpreadTSDataset(Dataset):
 
         goes_seq = (goes_clear * (1.0 - smoke_seq)).astype(np.float32)
 
-        # Daily wind vector (speed_norm, cos(dir), sin(dir))
-        wind_seq = np.zeros((t_use, 3), dtype=np.float32)
+        # Daily fire-weather vector (7-dim): [wind_spd, cos(dir), sin(dir), tmax_norm, humid_norm, precip_norm, daily_erc]
+        wind_seq = np.zeros((t_use, 7), dtype=np.float32)
         for t in range(t_use):
             spd_map = crop[t, self.CH_WIND_SPD]
             dir_map = crop[t, self.CH_WIND_DIR]
@@ -291,7 +296,33 @@ class WildfireSpreadTSDataset(Dataset):
             spd = float(np.nanmean(spd_map)) if not np.isnan(spd_map).all() else 4.0
             wdir = float(np.nanmean(dir_map)) if not np.isnan(dir_map).all() else 225.0
             rad = np.deg2rad(wdir)
-            wind_seq[t] = [float(np.clip(spd / 20.0, 0.0, 1.5)), float(np.cos(rad)), float(np.sin(rad))]
+
+            t_map = crop[t, self.CH_TMAX] if not np.isnan(crop[t, self.CH_TMAX]).all() else crop[t, self.CH_FCST_TEMP]
+            t_raw = float(np.nanmean(t_map)) if not np.isnan(t_map).all() else 301.15
+            t_c = (t_raw - 273.15) if t_raw > 150.0 else t_raw
+            tmax_norm = float(np.clip(t_c / 45.0, -0.5, 1.5))
+
+            h_map = crop[t, self.CH_HUMIDITY] if not np.isnan(crop[t, self.CH_HUMIDITY]).all() else crop[t, self.CH_FCST_HUMIDITY]
+            h_raw = float(np.nanmean(h_map)) if not np.isnan(h_map).all() else 0.006
+            humid_norm = float(np.clip(h_raw * 100.0, 0.0, 2.5))
+
+            p_map = crop[t, self.CH_PRECIP]
+            p_raw = float(np.nanmean(p_map)) if not np.isnan(p_map).all() else 0.0
+            precip_norm = float(np.clip(p_raw / 20.0, 0.0, 2.0))
+
+            e_map = crop[t, self.CH_ERC]
+            e_raw = float(np.nanmean(e_map)) if not np.isnan(e_map).all() else 60.0
+            erc_norm = float(np.clip(e_raw / 100.0, 0.0, 1.5))
+
+            wind_seq[t] = [
+                float(np.clip(spd / 20.0, 0.0, 1.5)),
+                float(np.cos(rad)),
+                float(np.sin(rad)),
+                tmax_norm,
+                humid_norm,
+                precip_norm,
+                erc_norm,
+            ]
 
         action_seq = np.zeros((t_use, 2, self.patch_size, self.patch_size), dtype=np.float32)
 
@@ -333,8 +364,12 @@ class WildfireSpreadTSDataset(Dataset):
         goes_seq = active_gt.reshape(t_use, 1, 8, 8, 8, 8).mean(axis=(3, 5))
         smoke_seq = np.zeros_like(goes_seq)
         action_seq = np.zeros((t_use, 2, self.patch_size, self.patch_size), dtype=np.float32)
-        wind_seq = np.zeros((t_use, 3), dtype=np.float32)
+        wind_seq = np.zeros((t_use, 7), dtype=np.float32)
         wind_seq[:, 0] = 0.45
+        wind_seq[:, 2] = 1.0
+        wind_seq[:, 3] = 0.65
+        wind_seq[:, 4] = 0.60
+        wind_seq[:, 6] = 0.60
 
         return {
             "static_ctx": torch.from_numpy(static_ctx),

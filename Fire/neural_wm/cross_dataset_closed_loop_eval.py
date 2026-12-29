@@ -454,12 +454,13 @@ def run_4stage_case(
                             for r, c in crew._path:
                                 fb[max(0, r - half):min(n, r + half + 1), max(0, c - half):min(n, c + half + 1)] = True
                             fb_f = fb.astype(np.float32)
-                            h_r, mu_r, lv_r = wm.h.copy(), wm.mu_p.copy(), wm.lv_p.copy()
+                            h_r, mu_r, lv_r, bm_r = wm.h.copy(), wm.mu_p.copy(), wm.lv_p.copy(), wm.burn_logit_mem.copy()
                             fut_burn = wm.last_burned_prob
                             for _ in range(8):
                                 h_r, mu_r, lv_r, _, fut_burn, _, _ = wm._run_step(
-                                    h_r, mu_r, lv_r, zeros_g, ones_s, fb_f, w_vec, 1.0, record_latency=False
+                                    h_r, mu_r, lv_r, zeros_g, ones_s, fb_f, w_vec, 1.0, record_latency=False, burn_mem=bm_r
                                 )
+                                bm_r = wm._last_burn_mem_out.copy()
                             pred_burn_km2 = float((fut_burn >= 0.35).sum()) * (terrain.cell_size_m ** 2) / 1e6
                             wui_loss = float((fut_burn * terrain.wui_value).sum() * 100.0)
                             breach = float(np.clip((wind_mph / 90.0) * (58.0 if cwidth == 1 else 22.0), 6.0, 68.0))

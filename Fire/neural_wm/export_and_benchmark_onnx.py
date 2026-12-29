@@ -38,13 +38,14 @@ def main() -> None:
     goes_obs = torch.rand(1, 1, 8, 8)
     smoke_mask = torch.zeros(1, 1, 8, 8)
     action_eff = torch.zeros(1, 2, 64, 64)
-    wind_vec = torch.tensor([[0.85, 0.72, -0.69]], dtype=torch.float32)
+    wind_vec = torch.tensor([[0.85, 0.72, -0.69, 0.65, 0.25, 0.0, 0.70]], dtype=torch.float32)
     has_prior = torch.tensor([1.0], dtype=torch.float32)
+    burn_logit_prev = torch.full((1, 1, 64, 64), -6.0, dtype=torch.float32)
 
     fp32_path = os.path.join(args.out_dir, "satfire_wm_fp32.onnx")
     export_kwargs = {
-        "input_names": ["h_prev", "mu_prior_prev", "logvar_prior_prev", "static_ctx", "goes_obs", "smoke_mask", "action_eff", "wind_vec", "has_prior"],
-        "output_names": ["h_next", "mu_prior_next", "logvar_prior_next", "active_prob", "burned_prob", "goes_pred", "surprise"],
+        "input_names": ["h_prev", "mu_prior_prev", "logvar_prior_prev", "static_ctx", "goes_obs", "smoke_mask", "action_eff", "wind_vec", "has_prior", "burn_logit_prev"],
+        "output_names": ["h_next", "mu_prior_next", "logvar_prior_next", "active_prob", "burned_prob", "goes_pred", "surprise", "burn_logit_next"],
         "opset_version": 17,
     }
     if "dynamo" in inspect.signature(torch.onnx.export).parameters:
@@ -52,7 +53,7 @@ def main() -> None:
 
     torch.onnx.export(
         wrapper,
-        (h_prev, mu_p, lv_p, static_ctx, goes_obs, smoke_mask, action_eff, wind_vec, has_prior),
+        (h_prev, mu_p, lv_p, static_ctx, goes_obs, smoke_mask, action_eff, wind_vec, has_prior, burn_logit_prev),
         fp32_path,
         **export_kwargs,
     )
@@ -82,6 +83,7 @@ def main() -> None:
         "action_eff": action_eff.numpy(),
         "wind_vec": wind_vec.numpy(),
         "has_prior": has_prior.numpy(),
+        "burn_logit_prev": burn_logit_prev.numpy(),
     }
     for _ in range(5):
         sess.run(None, feed)
