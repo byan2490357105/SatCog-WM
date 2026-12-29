@@ -85,7 +85,8 @@ def _run_episode(
 
         goes_in = sim.last_goes_8x8.copy()
         smoke_in = sim.last_smoke_8x8.copy()
-        if smoke_blackout_prob > 0.0 and rng.random() < smoke_blackout_prob:
+        is_blacked_out = bool(smoke_blackout_prob > 0.0 and rng.random() < smoke_blackout_prob)
+        if is_blacked_out:
             goes_in[:] = 0.0
             smoke_in[:] = 1.0
 
@@ -112,12 +113,12 @@ def _run_episode(
         else:
             if surp < max(0.5, delta - 0.10):
                 rearmed = True
-            if step == 0 and delta <= 2.0:
+            if step == 0 and delta <= 2.0 and not is_blacked_out:
                 alert_count += 1
                 last_alert_step = step
                 rearmed = False
                 wm.sync_on_wakeup(goes_in, smoke_in)
-            elif not charlie_dispatched and ((surp > delta and (step >= 10 or sw_pos > 0.012)) or (delta <= 1.8 and step >= 18)):
+            elif not is_blacked_out and not charlie_dispatched and surp > delta and (step >= 10 or sw_pos > 0.012):
                 charlie_dispatched = True
                 alert_count += 1
                 last_alert_step = step
@@ -130,7 +131,7 @@ def _run_episode(
                 sim.add_bulldozer_crew(c_charlie)
                 wm.register_crew_mask(c_charlie)
                 wm.sync_on_wakeup(goes_in, smoke_in)
-            elif (step - last_alert_step) >= 5 and (surp > delta + 0.15 or (rearmed and surp > delta)):
+            elif not is_blacked_out and (step - last_alert_step) >= 5 and (surp > delta + 0.15 or (rearmed and surp > delta)):
                 alert_count += 1
                 last_alert_step = step
                 rearmed = False
@@ -175,7 +176,7 @@ def _run_parallel_configs(configs: List[Dict[str, Any]], workers: int) -> Dict[A
 
 
 def run_delta_pareto_sweep(terrain: TerrainSpec, onnx_model: str, seeds: List[int], workers: int = 0) -> List[Dict[str, Any]]:
-    deltas = [0.0, 0.90, 1.15, 1.35, 1.65, 2.20, 99.0]
+    deltas = [0.0, 0.90, 1.15, 1.35, 1.65, 2.20, 2.80, 99.0]
     threads = 1 if (min(4, os.cpu_count() or 1) if workers <= 0 else workers) > 1 else 0
     configs = [
         {"key": d, "terrain": terrain, "strategy": "closed_loop", "seed": s, "onnx_model": onnx_model, "delta": d, "intra_op_threads": threads}

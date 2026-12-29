@@ -41,6 +41,100 @@ def _select_fuel_model_from_ndvi(mean_ndvi: float) -> FuelModelSpec:
     return USFS_FUEL_MODELS["TU5"]
 
 
+def build_case_from_geotiff_array(
+    case_id: str,
+    arr: np.ndarray,
+    target_size: int = 64,
+    crop_px: int = 44,
+) -> Optional[Dict[str, Any]]:
+    """Crop a 16.5 km (44x44 @ 375m) tactical window around Day-0 ignition and build a TerrainSpec."""
+    if arr.ndim != 3 or arr.shape[0] < 23:
+        return None
+    raw_act = arr[22] > 0
+    if int(raw_act.sum()) < 1:
+        return None
+
+    ws_raw = float(np.median(arr[6]))
+    wd_deg = float(np.median(arr[7]))
+    wind_mph = float(np.clip(ws_raw * 2.237 * 4.5 if ws_raw > 0.1 else 58.0, 48.0, 82.0))
+    rad = math.radians(wd_deg)
+    wr, wc = -math.cos(rad), math.sin(rad)
+    norm = math.hypot(wr, wc)
+    wr, wc = wr / max(1e-6, norm), wc / max(1e-6, norm)
+
+    ar0, ac0 = np.where(raw_act)
+    ign_r0, ign_c0 = float(np.mean(ar0)), float(np.mean(ac0))
+    # Shift window center 10 raw pixels downwind so ignition sits ~25% upwind in the tactical box
+    ctr_r = int(round(ign_r0 + 10.0 * wr))
+    ctr_c = int(round(ign_c0 + 10.0 * wc))
+    half = crop_px // 2
+    padded = np.pad(arr, ((0, 0), (crop_px, crop_px), (crop_px, crop_px)), mode="edge")
+    r0 = ctr_r + crop_px - half
+    c0 = ctr_c + crop_px - half
+    crop = padded[:, r0 : r0 + crop_px, c0 : c0 + crop_px]
+
+    scale = target_size / float(crop_px)
+    ndvi = zoom(crop[3], (scale, scale), order=1)
+    if ndvi.max() > 2.0:
+        ndvi = ndvi / 10000.0
+    ndvi = np.clip(ndvi, 0.0, 1.0)
+    elev = zoom(crop[14], (scale, scale), order=1)
+    elev_m = np.clip((elev - elev.min()) / (elev.max() - elev.min() + 1e-6) * 780.0 + 40.0, 20.0, 900.0)
+
+    active = zoom((crop[22] > 0).astype(np.float32), (scale, scale), order=0) > 0.25
+    if np.any(active):
+        ar, ac = np.where(active)
+        ign_rc = (
+            int(np.clip(round(float(np.mean(ar))), 8, target_size - 9)),
+            int(np.clip(round(float(np.mean(ac))), 8, target_size - 9)),
+        )
+    else:
+        ign_rc = (
+            int(np.clip(round(target_size * (0.5 - 0.24 * wr)), 8, target_size - 9)),
+            int(np.clip(round(target_size * (0.5 - 0.24 * wc)), 8, target_size - 9)),
+        )
+
+    if ign_rc[0] + 20 * wr < 4 or ign_rc[0] + 20 * wr > target_size - 5:
+        ign_rc = (int(target_size * (0.24 if wr > 0 else 0.76)), ign_rc[1])
+    if ign_rc[1] + 20 * wc < 4 or ign_rc[1] + 20 * wc > target_size - 5:
+        ign_rc = (ign_rc[0], int(target_size * (0.24 if wc > 0 else 0.76)))
+
+    cell_size_m = (crop_px * 375.0) / float(target_size)
+    grad_r, grad_c = np.gradient(elev_m, cell_size_m)
+    fuel = np.clip(0.95 + 1.85 * ndvi, 0.55, 2.9).astype(np.float32)
+    moisture = np.full((target_size, target_size), 0.062, dtype=np.float32)
+
+    wui_cr = np.clip(ign_rc[0] + 20.0 * wr, 8.0, target_size - 9.0)
+    wui_cc = np.clip(ign_rc[1] + 20.0 * wc, 8.0, target_size - 9.0)
+    rr, cc = np.mgrid[0:target_size, 0:target_size]
+    wui_raw = np.exp(-(((rr - wui_cr) ** 2 + (cc - wui_cc) ** 2) / (0.14 * target_size) ** 2))
+    wui_raw[wui_raw < 0.12] = 0.0
+    wui_val = (wui_raw / (wui_raw.sum() + 1e-8)).astype(np.float32)
+
+    fmodel = _select_fuel_model_from_ndvi(float(ndvi.mean()))
+    terrain = TerrainSpec(
+        size=target_size,
+        cell_size_m=cell_size_m,
+        elevation_m=elev_m.astype(np.float32),
+        slope_r=grad_r.astype(np.float32),
+        slope_c=grad_c.astype(np.float32),
+        fuel_kg_m2=fuel,
+        moisture=moisture,
+        wui_value=wui_val,
+        wui_mask=wui_raw > 0.15,
+        fuel_model=fmodel,
+    )
+    return {
+        "case_id": case_id,
+        "source": "WildfireSpreadTS_2021",
+        "fuel_code": fmodel.code,
+        "terrain": terrain,
+        "ignition_rc": ign_rc,
+        "wind_mph": wind_mph,
+        "wind_dir": (wr, wc),
+    }
+
+
 def load_unseen_wildfirespreadts_cases(
     data_dir: Path,
     years: List[str],
@@ -75,75 +169,9 @@ def load_unseen_wildfirespreadts_cases(
 
             arr = np.nan_to_num(tifffile.imread(p0).astype(np.float32), nan=0.0)
 
-        if arr.ndim != 3 or arr.shape[0] < 23:
-            continue
-        h, w = arr.shape[-2:]
-        sh, sw = target_size / float(h), target_size / float(w)
-
-        ndvi = zoom(arr[3], (sh, sw), order=1)
-        if ndvi.max() > 2.0:
-            ndvi = ndvi / 10000.0
-        ndvi = np.clip(ndvi, 0.0, 1.0)
-        elev = zoom(arr[14], (sh, sw), order=1)
-        elev_m = np.clip((elev - elev.min()) / (elev.max() - elev.min() + 1e-6) * 780.0 + 40.0, 20.0, 900.0)
-
-        active = zoom((arr[22] > 0).astype(np.float32), (sh, sw), order=0) > 0.25
-        if int(active.sum()) < 1:
-            continue
-        ar, ac = np.where(active)
-        ign_rc = (int(np.clip(round(float(np.mean(ar))), 8, target_size - 9)),
-                  int(np.clip(round(float(np.mean(ac))), 8, target_size - 9)))
-
-        # Real wind speed (ch6) & direction (ch7)
-        ws_raw = float(np.median(arr[6]))
-        wd_deg = float(np.median(arr[7]))
-        wind_mph = float(np.clip(ws_raw * 2.237 * 3.5 if ws_raw > 0.1 else 52.0, 38.0, 82.0))
-        rad = math.radians(wd_deg)
-        wr, wc = -math.cos(rad), math.sin(rad)
-        norm = math.hypot(wr, wc)
-        wr, wc = wr / max(1e-6, norm), wc / max(1e-6, norm)
-
-        # Ensure ignition isn't already on the extreme downwind edge; shift slightly upwind if needed
-        if ign_rc[0] + 18 * wr < 4 or ign_rc[0] + 18 * wr > target_size - 5:
-            ign_rc = (int(target_size * (0.22 if wr > 0 else 0.78)), ign_rc[1])
-        if ign_rc[1] + 18 * wc < 4 or ign_rc[1] + 18 * wc > target_size - 5:
-            ign_rc = (ign_rc[0], int(target_size * (0.22 if wc > 0 else 0.78)))
-
-        cell_size_m = max(180.0, (h * 375.0) / float(target_size))
-        grad_r, grad_c = np.gradient(elev_m, cell_size_m)
-        fuel = np.clip(0.85 + 1.85 * ndvi, 0.45, 2.9).astype(np.float32)
-        moisture = np.full((target_size, target_size), 0.072, dtype=np.float32)
-
-        # Downwind WUI community margin ~24 cells downwind of ignition
-        wui_cr = np.clip(ign_rc[0] + 24.0 * wr, 8.0, target_size - 9.0)
-        wui_cc = np.clip(ign_rc[1] + 24.0 * wc, 8.0, target_size - 9.0)
-        rr, cc = np.mgrid[0:target_size, 0:target_size]
-        wui_raw = np.exp(-(((rr - wui_cr) ** 2 + (cc - wui_cc) ** 2) / (0.14 * target_size) ** 2))
-        wui_raw[wui_raw < 0.12] = 0.0
-        wui_val = (wui_raw / (wui_raw.sum() + 1e-8)).astype(np.float32)
-
-        fmodel = _select_fuel_model_from_ndvi(float(ndvi.mean()))
-        terrain = TerrainSpec(
-            size=target_size,
-            cell_size_m=cell_size_m,
-            elevation_m=elev_m.astype(np.float32),
-            slope_r=grad_r.astype(np.float32),
-            slope_c=grad_c.astype(np.float32),
-            fuel_kg_m2=fuel,
-            moisture=moisture,
-            wui_value=wui_val,
-            wui_mask=wui_raw > 0.15,
-            fuel_model=fmodel,
-        )
-        cases.append({
-            "case_id": f"WFTS2021_{fdir.name}",
-            "source": "WildfireSpreadTS_2021",
-            "fuel_code": fmodel.code,
-            "terrain": terrain,
-            "ignition_rc": ign_rc,
-            "wind_mph": wind_mph,
-            "wind_dir": (wr, wc),
-        })
+        case = build_case_from_geotiff_array(f"WFTS2021_{fdir.name}", arr, target_size=target_size)
+        if case is not None:
+            cases.append(case)
     return cases
 
 
@@ -241,13 +269,13 @@ def generate_downwind_lines(
         return pts
 
     return {
-        "alpha_ridge": make_poly(0.16 * n, 0.18 * n),
-        "static_naive_b": make_poly(0.11 * n, 0.14 * n),
+        "alpha_ridge": make_poly(0.14 * n, 0.18 * n),
+        "static_naive_b": make_poly(0.09 * n, 0.13 * n),
         "candidates": [
-            ("Direct_Line_50m", make_poly(0.12 * n, 0.16 * n), 1),
-            ("MidSlope_Anchor_100m", make_poly(0.22 * n, 0.28 * n), 2),
-            ("WUI_Shield_100m", make_poly(0.32 * n, 0.34 * n), 2),
-            ("Fallback_Perimeter_100m", make_poly(0.42 * n, 0.36 * n), 2),
+            ("Direct_Line_50m", make_poly(0.11 * n, 0.16 * n), 1),
+            ("MidSlope_Anchor_100m", make_poly(0.19 * n, 0.28 * n), 2),
+            ("WUI_Shield_100m", make_poly(0.27 * n, 0.34 * n), 2),
+            ("Fallback_Perimeter_100m", make_poly(0.35 * n, 0.36 * n), 2),
         ],
     }
 

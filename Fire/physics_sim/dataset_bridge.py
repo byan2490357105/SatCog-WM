@@ -130,7 +130,7 @@ def build_randomized_domain_terrain(
     size: int = 64,
 ) -> tuple[TerrainSpec, tuple[int, int], tuple[float, float, float]]:
     """Build randomized multi-fuel, multi-wind-angle terrain for causal world-model generalization."""
-    fuel_code = str(rng.choice(["SH7", "TU5", "FM1"]))
+    fuel_code = str(rng.choice(["SH7", "SH7", "TU5"]))
     fmodel = USFS_FUEL_MODELS[fuel_code]
     cell_m = 16_000.0 / size
     rr, cc = np.mgrid[0:size, 0:size]
@@ -138,7 +138,7 @@ def build_randomized_domain_terrain(
 
     angle = float(rng.uniform(0.0, 2.0 * np.pi))
     wr, wc = float(np.sin(angle)), float(np.cos(angle))
-    wind_mph = float(rng.uniform(42.0, 86.0))
+    wind_mph = float(rng.uniform(52.0, 86.0))
 
     # Randomized mountain ridge + slope
     r_c, c_c = float(rng.uniform(0.3, 0.7)), float(rng.uniform(0.3, 0.7))
@@ -148,9 +148,9 @@ def build_randomized_domain_terrain(
         900.0,
     ).astype(np.float32)
     gr, gc = np.gradient(elev_m, cell_m)
-    fuel_base = {"FM1": 0.65, "TU5": 2.25, "SH7": 2.22}[fuel_code]
+    fuel_base = {"TU5": 2.35, "SH7": 2.22}[fuel_code]
     fuel = np.full((size, size), fuel_base, dtype=np.float32)
-    moisture = np.full((size, size), float(rng.uniform(0.055, 0.085)), dtype=np.float32)
+    moisture = np.full((size, size), float(rng.uniform(0.050, 0.068)), dtype=np.float32)
 
     ign_r = int(np.clip(round((0.5 - 0.28 * wr) * size), 8, size - 9))
     ign_c = int(np.clip(round((0.5 - 0.28 * wc) * size), 8, size - 9))
@@ -199,7 +199,7 @@ def _generate_episode_worker(task_args: tuple) -> tuple:
     """Top-level picklable worker for parallel continuous-physics episode generation."""
     i, base_terrain, base_static, base_wui, seq_len, steps_per_frame, seed, paired, multi_domain = task_args
     rng = np.random.default_rng(seed + i * 997)
-    use_md = multi_domain and (i % 2 == 1)
+    use_md = multi_domain and (i % 3 == 2)
     if use_md:
         terrain_i, ign, c_wind = build_randomized_domain_terrain(rng, size=64)
         st_i = terrain_to_static_ctx(terrain_i)

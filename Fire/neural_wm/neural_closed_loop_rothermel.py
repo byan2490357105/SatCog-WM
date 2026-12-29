@@ -182,7 +182,7 @@ def train_causal_world_model(
                 true_ite = ((burn0[:, -1, 0] - burn1[:, -1, 0]) * wui_norm).sum(dim=(-2, -1)) * 100.0
                 ite_loss = torch.nn.functional.smooth_l1_loss(pred_ite, true_ite)
 
-                loss = 0.5 * (l0 + l1) + 0.8 * 0.5 * (ol_l0 + ol_l1) + mono_weight * mono + 0.05 * ite_loss
+                loss = 0.5 * (l0 + l1) + 0.8 * 0.5 * (ol_l0 + ol_l1) + mono_weight * mono + 0.12 * ite_loss
 
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
@@ -492,10 +492,10 @@ def main() -> None:
     p.add_argument("--num-pairs", type=int, default=80)
     p.add_argument("--seq-len", type=int, default=12)
     p.add_argument("--steps-per-frame", type=int, default=4)
-    p.add_argument("--epochs", type=int, default=25)
+    p.add_argument("--epochs", type=int, default=35)
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--lr", type=float, default=3e-4)
-    p.add_argument("--mono-weight", type=float, default=0.5)
+    p.add_argument("--mono-weight", type=float, default=1.2)
     p.add_argument("--init-ckpt", type=str, default="")
     p.add_argument("--eval-seeds", type=str, default="42,123,2025")
     p.add_argument("--multi-domain", action="store_true", help="Mix multi-fuel & 360-deg wind domains with Palisades SH7")
@@ -510,7 +510,7 @@ def main() -> None:
     if device.type == "cuda":
         torch.backends.cudnn.benchmark = True
 
-    tag = "multidomain" if args.multi_domain else "sh7"
+    tag = "multidomain_v2" if args.multi_domain else "sh7"
     npz_path = out_dir / f"paired_rothermel_{tag}_{args.num_pairs}pairs.npz"
     if not npz_path.exists():
         export_neural_wm_dataset(
