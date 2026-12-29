@@ -34,6 +34,13 @@ def set_all_seeds(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+def _atomic_torch_save(obj: Any, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
 class ListDataset(Dataset):
     """Lightweight in-memory dataset wrapper for cached .pt sequences."""
 
@@ -910,6 +917,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--num-workers", type=int, default=2)
     p.add_argument("--amp", action="store_true")
     p.add_argument("--matched-params", action="store_true", help="Widen ConvLSTM/UTAE/SimVP baselines to ~1.1M params")
+    p.add_argument("--resume", action="store_true", help="Resume from per-model checkpoints in out_dir/checkpoints")
     p.add_argument("--out-dir", type=str, default="./outputs_wildfirespreadts")
     return p.parse_args()
 
@@ -940,6 +948,57 @@ def main() -> None:
     onnx_report: Optional[Dict[str, Any]] = None
     wilcoxon_report: Dict[str, Dict[str, float]] = {}
     out_dir = Path(args.out_dir)
+    if (
+        args.resume
+        and (out_dir / "benchmark_results.json").exists()
+        and (out_dir / "benchmark_table.md").exists()
+        and (out_dir / "best_satfire_wm_2021.pt").exists()
+    ):
+        print(f"[Resume] Benchmark already complete in {out_dir}, skipping.")
+        return
+
+    ckpt_dir = out_dir / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    model_entries = [
+        ("Persistence", "persistence", None, False, False),
+        ("UNet-2D", "unet2d", lambda: UNet2DBaseline(in_ch=in_ch), False, False),
+        (
+            "ConvLSTM",
+            "convlstm",
+            lambda: ConvLSTMBaseline(in_ch=in_ch, hid=128) if args.matched_params else ConvLSTMBaseline(in_ch=in_ch),
+            False,
+            False,
+        ),
+        (
+            "UTAE (ICCV 21)",
+            "utae",
+            lambda: UTAEBaseline(in_ch=in_ch, base_ch=56) if args.matched_params else UTAEBaseline(in_ch=in_ch),
+            False,
+            False,
+        ),
+        (
+            "SimVP (CVPR 22)",
+            "simvp",
+            lambda: SimVPBaseline(in_ch=in_ch, hid=160) if args.matched_params else SimVPBaseline(in_ch=in_ch),
+            False,
+            False,
+        ),
+        (
+            "SatFire-WM (No-Gate)",
+            "satfire_nogate",
+            lambda: SatFireJEPAWorldModel(static_ch=5, latent_ch=64, hidden_ch=96, wind_dim=wind_dim),
+            True,
+            True,
+        ),
+        (
+            "SatFire-WM (Full)",
+            "satfire_full",
+            lambda: SatFireJEPAWorldModel(static_ch=5, latent_ch=64, hidden_ch=96, wind_dim=wind_dim),
+            True,
+            False,
+        ),
+    ]
 
     for s_idx, seed in enumerate(seeds):
         print(f"\n=== Seed {seed} ({s_idx + 1}/{len(seeds)}) ===")
@@ -948,47 +1007,58 @@ def main() -> None:
             train_ds, batch_size=args.batch_size, shuffle=True, num_workers=dl_workers, pin_memory=(device.type == "cuda"), persistent_workers=(dl_workers > 0)
         )
 
-        unet = UNet2DBaseline(in_ch=in_ch)
-        if args.matched_params:
-            convlstm = ConvLSTMBaseline(in_ch=in_ch, hid=128)
-            utae = UTAEBaseline(in_ch=in_ch, base_ch=56)
-            simvp = SimVPBaseline(in_ch=in_ch, hid=160)
-        else:
-            convlstm = ConvLSTMBaseline(in_ch=in_ch)
-            utae = UTAEBaseline(in_ch=in_ch)
-            simvp = SimVPBaseline(in_ch=in_ch)
-        satfire_nogate = SatFireJEPAWorldModel(static_ch=5, latent_ch=64, hidden_ch=96, wind_dim=wind_dim)
-        satfire_full = SatFireJEPAWorldModel(static_ch=5, latent_ch=64, hidden_ch=96, wind_dim=wind_dim)
-
-        train_baseline(unet, train_loader, args.epochs, device, args.amp, lr=args.lr)
-        train_baseline(convlstm, train_loader, args.epochs, device, args.amp, lr=args.lr)
-        train_baseline(utae, train_loader, args.epochs, device, args.amp, lr=args.lr)
-        train_baseline(simvp, train_loader, args.epochs, device, args.amp, lr=args.lr)
-        train_satfire(satfire_nogate, train_loader, args.epochs, device, args.amp, zero_smoke=True, lr=args.lr)
-        train_satfire(satfire_full, train_loader, args.epochs, device, args.amp, zero_smoke=False, lr=args.lr)
-
-        models_spec = [
-            ("Persistence", None, False, False),
-            ("UNet-2D", unet, False, False),
-            ("ConvLSTM", convlstm, False, False),
-            ("UTAE (ICCV 21)", utae, False, False),
-            ("SimVP (CVPR 22)", simvp, False, False),
-            ("SatFire-WM (No-Gate)", satfire_nogate, True, True),
-            ("SatFire-WM (Full)", satfire_full, True, False),
-        ]
-
         c_rows, s_rows, b_rows, b3_rows = [], [], [], []
-        for name, mdl, is_sf, z_sm in models_spec:
-            rc, _ = evaluate_model(name, mdl, clear_loader, device, is_satfire=is_sf, zero_smoke=z_sm, eval_smoke_rate=0.0)
-            rs, preds = evaluate_model(name, mdl, clear_loader, device, is_satfire=is_sf, zero_smoke=z_sm, eval_smoke_rate=args.smoke_rate)
-            rb, _ = evaluate_model(name, mdl, clear_loader, device, is_satfire=is_sf, zero_smoke=z_sm, eval_smoke_rate=0.0, blind_last_k=2)
-            rb3, _ = evaluate_model(name, mdl, clear_loader, device, is_satfire=is_sf, zero_smoke=z_sm, eval_smoke_rate=0.0, blind_last_k=3)
+        for m_idx, (name, slug, builder, is_sf, z_sm) in enumerate(model_entries):
+            ckpt_file = ckpt_dir / f"seed{seed}_{slug}.pt"
+            mdl = None
+            if args.resume and ckpt_file.exists():
+                blob = torch.load(ckpt_file, map_location="cpu", weights_only=False)
+                rc, rs, rb, rb3 = blob["rc"], blob["rs"], blob["rb"], blob["rb3"]
+                if s_idx == 0 and blob.get("qual_preds") is not None:
+                    qual_preds[name] = blob["qual_preds"]
+                print(f"  [Resume] Loaded completed model checkpoint: {ckpt_file.name}")
+            else:
+                set_all_seeds(seed + m_idx * 17)
+                mdl = builder() if builder is not None else None
+                if mdl is not None:
+                    if is_sf:
+                        train_satfire(mdl, train_loader, args.epochs, device, args.amp, zero_smoke=z_sm, lr=args.lr)
+                    else:
+                        train_baseline(mdl, train_loader, args.epochs, device, args.amp, lr=args.lr)
+                rc, _ = evaluate_model(name, mdl, clear_loader, device, is_satfire=is_sf, zero_smoke=z_sm, eval_smoke_rate=0.0)
+                rs, preds = evaluate_model(name, mdl, clear_loader, device, is_satfire=is_sf, zero_smoke=z_sm, eval_smoke_rate=args.smoke_rate)
+                rb, _ = evaluate_model(name, mdl, clear_loader, device, is_satfire=is_sf, zero_smoke=z_sm, eval_smoke_rate=0.0, blind_last_k=2)
+                rb3, _ = evaluate_model(name, mdl, clear_loader, device, is_satfire=is_sf, zero_smoke=z_sm, eval_smoke_rate=0.0, blind_last_k=3)
+                if s_idx == 0:
+                    qual_preds[name] = preds
+                _atomic_torch_save(
+                    {"name": name, "rc": rc, "rs": rs, "rb": rb, "rb3": rb3, "qual_preds": preds if s_idx == 0 else None},
+                    ckpt_file,
+                )
+
             c_rows.append(rc)
             s_rows.append(rs)
             b_rows.append(rb)
             b3_rows.append(rb3)
-            if s_idx == 0:
-                qual_preds[name] = preds
+
+            if s_idx == 0 and slug == "satfire_full":
+                best_ckpt_path = out_dir / "best_satfire_wm_2021.pt"
+                if mdl is not None:
+                    _atomic_torch_save({"model": mdl.state_dict(), "args": vars(args)}, best_ckpt_path)
+                onnx_rep_path = out_dir / "onnx_quantization_report.json"
+                if args.resume and onnx_rep_path.exists() and (out_dir / "satfire_wm_int8.onnx").exists():
+                    onnx_report = json.loads(onnx_rep_path.read_text(encoding="utf-8"))
+                else:
+                    if mdl is None:
+                        mdl = builder()
+                        ckpt_blob = torch.load(best_ckpt_path, map_location="cpu", weights_only=False)
+                        mdl.load_state_dict(ckpt_blob["model"])
+                    onnx_report = benchmark_onnx_retention(mdl, test_clear_ds, args.smoke_rate, out_dir)
+
+            if mdl is not None:
+                del mdl
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
 
         clear_runs.append(c_rows)
         smoke_runs.append(s_rows)
@@ -1003,9 +1073,6 @@ def main() -> None:
                     "smoke_p": compute_wilcoxon_p(sf_smoke_seq, s_row["per_seq_iou"]),
                     "blind_p": compute_wilcoxon_p(sf_blind_seq, b_row["per_seq_iou"]),
                 }
-            out_dir.mkdir(parents=True, exist_ok=True)
-            torch.save({"model": satfire_full.state_dict(), "args": vars(args)}, out_dir / "best_satfire_wm_2021.pt")
-            onnx_report = benchmark_onnx_retention(satfire_full, test_clear_ds, args.smoke_rate, out_dir)
 
     qual_batch = dict(next(iter(clear_loader)))
     qual_goes, qual_smoke = apply_smoke_mask_eval(qual_batch["goes_seq"], qual_batch["smoke_seq"], args.smoke_rate, seed_offset=0)

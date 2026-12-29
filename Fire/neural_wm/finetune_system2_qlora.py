@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -609,9 +610,11 @@ def train_qlora_system2(
     lora_alpha: int = 32,
     batch_size: int = 4,
     grad_accum: int = 2,
+    resume: bool = False,
+    save_every: int = 1,
 ) -> Tuple[Any, Any, float]:
     import torch
-    from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+    from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
     from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
     if torch.cuda.is_available():
@@ -630,6 +633,19 @@ def train_qlora_system2(
     pad_id = int(tokenizer.pad_token_id)
 
     base_model = AutoModelForCausalLM.from_pretrained(model_name, quantization_config=bnb_cfg, device_map="auto")
+    adapter_dir = out_dir / "qwen25_satfire_qlora"
+    if (
+        resume
+        and (adapter_dir / "adapter_config.json").exists()
+        and ((adapter_dir / "adapter_model.safetensors").exists() or (adapter_dir / "adapter_model.bin").exists())
+    ):
+        model = PeftModel.from_pretrained(base_model, str(adapter_dir))
+        model.config.use_cache = True
+        model.eval()
+        vram_mb = round(float(torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)), 1) if torch.cuda.is_available() else 0.0
+        print(f"[QLoRA] Loaded completed final adapter from {adapter_dir}, skipping training.")
+        return tokenizer, model, vram_mb
+
     base_model = prepare_model_for_kbit_training(base_model)
     lora_cfg = LoraConfig(
         r=lora_r,
@@ -639,8 +655,6 @@ def train_qlora_system2(
         task_type="CAUSAL_LM",
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
     )
-    model = get_peft_model(base_model, lora_cfg)
-    model.print_trainable_parameters()
 
     encoded_examples: List[Tuple[List[int], List[int]]] = []
     for sc in train_scenarios:
@@ -662,15 +676,31 @@ def train_qlora_system2(
     bs = max(1, batch_size)
     steps_per_ep = max(1, math.ceil(len(encoded_examples) / bs))
     total_opt_steps = max(1, math.ceil((steps_per_ep * epochs) / max(1, grad_accum)))
-    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=0.01)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_opt_steps)
+
+    ckpt_dir = out_dir / "checkpoint_latest"
+    state_path = ckpt_dir / "trainer_state.pt"
+    start_ep = 1
+    if resume and state_path.exists() and (ckpt_dir / "adapter_config.json").exists():
+        model = PeftModel.from_pretrained(base_model, str(ckpt_dir), is_trainable=True)
+        model.print_trainable_parameters()
+        optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=0.01)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_opt_steps)
+        st = torch.load(state_path, map_location="cpu", weights_only=False)
+        optimizer.load_state_dict(st["optimizer"])
+        scheduler.load_state_dict(st["scheduler"])
+        start_ep = int(st.get("epoch", 0)) + 1
+        print(f"[QLoRA] Resuming from epoch {start_ep}/{epochs} via {ckpt_dir}")
+    else:
+        model = get_peft_model(base_model, lora_cfg)
+        model.print_trainable_parameters()
+        optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=0.01)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_opt_steps)
 
     model.config.use_cache = False
     model.train()
-    rng = np.random.default_rng(42)
 
-    for ep in range(1, epochs + 1):
-        order = rng.permutation(len(encoded_examples))
+    for ep in range(start_ep, epochs + 1):
+        order = np.random.default_rng(42 + ep).permutation(len(encoded_examples))
         ep_loss = 0.0
         n_batches = 0
         optimizer.zero_grad(set_to_none=True)
@@ -699,11 +729,17 @@ def train_qlora_system2(
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
         print(f"[QLoRA] Epoch {ep}/{epochs} | Train Loss={ep_loss / max(1, n_batches):.4f}")
+        if ep < epochs and ep % max(1, save_every) == 0:
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            model.save_pretrained(str(ckpt_dir))
+            tmp_st = state_path.with_suffix(".pt.tmp")
+            torch.save({"epoch": ep, "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict()}, tmp_st)
+            os.replace(tmp_st, state_path)
 
-    adapter_dir = out_dir / "qwen25_satfire_qlora"
     adapter_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(str(adapter_dir))
     tokenizer.save_pretrained(str(adapter_dir))
+    shutil.rmtree(ckpt_dir, ignore_errors=True)
     model.config.use_cache = True
     model.eval()
     vram_mb = round(float(torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)), 1) if torch.cuda.is_available() else 0.0
@@ -757,19 +793,38 @@ def main() -> None:
     p.add_argument("--train-batch-size", type=int, default=4)
     p.add_argument("--eval-batch-size", type=int, default=6)
     p.add_argument("--workers", type=int, default=0)
+    p.add_argument("--resume", action="store_true", help="Resume from rolling QLoRA checkpoint or cached dataset")
+    p.add_argument("--save-every", type=int, default=1, help="Save rolling QLoRA checkpoint every N epochs")
     p.add_argument("--out-dir", type=str, default="./outputs_system2_qlora")
     args = p.parse_args()
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    print(f"Generating constraint-aware physics dataset ({args.train_fires} train fires -> {args.train_samples} samples, {args.test_fires} test fires)...")
-    train_data, test_data = generate_physics_tactical_dataset(
-        num_train_fires=args.train_fires,
-        train_samples=args.train_samples,
-        num_test_fires=args.test_fires,
-        seed=42,
-        workers=args.workers,
-    )
+    if (
+        args.resume
+        and (out_dir / "qlora_system2_report.json").exists()
+        and (out_dir / "qwen25_satfire_qlora" / "adapter_config.json").exists()
+    ):
+        print(f"[Resume] QLoRA report & adapter already complete in {out_dir}, skipping.")
+        return
+
+    ds_cache = out_dir / f"qlora_dataset_{args.train_fires}_{args.train_samples}_{args.test_fires}.json"
+    if args.resume and ds_cache.exists():
+        print(f"[Resume] Loading cached physics dataset from {ds_cache} ...")
+        ds_blob = json.loads(ds_cache.read_text(encoding="utf-8"))
+        train_data, test_data = ds_blob["train"], ds_blob["test"]
+    else:
+        print(f"Generating constraint-aware physics dataset ({args.train_fires} train fires -> {args.train_samples} samples, {args.test_fires} test fires)...")
+        train_data, test_data = generate_physics_tactical_dataset(
+            num_train_fires=args.train_fires,
+            train_samples=args.train_samples,
+            num_test_fires=args.test_fires,
+            seed=42,
+            workers=args.workers,
+        )
+        tmp_ds = ds_cache.with_suffix(".json.tmp")
+        tmp_ds.write_text(json.dumps({"train": train_data, "test": test_data}), encoding="utf-8")
+        os.replace(tmp_ds, ds_cache)
     few_shot_ex = [train_data[0], train_data[1]]
 
     base_burn = round(float(np.mean([sc["outcomes"]["No_Intervention"]["burned_area_km2"] for sc in test_data])), 2)
@@ -791,6 +846,8 @@ def main() -> None:
             lora_r=args.lora_r,
             lora_alpha=args.lora_alpha,
             batch_size=args.train_batch_size,
+            resume=args.resume,
+            save_every=args.save_every,
         )
         with peft_model.disable_adapter():
             zs = evaluate_method(test_data, "Zero-Shot Qwen2.5", "zero_shot", "hf", args.max_new_tokens, (tok, peft_model), eval_batch_size=args.eval_batch_size)

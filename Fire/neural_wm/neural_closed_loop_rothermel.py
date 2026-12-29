@@ -143,6 +143,13 @@ def rollout_open_loop_train(
     return torch.stack(burn_logits, dim=1)
 
 
+def _atomic_torch_save(obj: object, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
 def train_causal_world_model(
     model: SatFireJEPAWorldModel,
     train_loader: DataLoader,
@@ -152,6 +159,9 @@ def train_causal_world_model(
     use_amp: bool,
     device: torch.device,
     save_path: Path,
+    resume_path: Path | None = None,
+    save_every: int = 5,
+    resume: bool = False,
 ) -> float:
     criterion = SatFireJEPALoss()
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
@@ -159,9 +169,22 @@ def train_causal_world_model(
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp and device.type == "cuda")
 
     best_loss = float("inf")
-    for ep in range(1, epochs + 1):
+    start_ep = 1
+    if resume and resume_path is not None and resume_path.exists():
+        ck = torch.load(resume_path, map_location=device, weights_only=False)
+        model.load_state_dict(ck["model"])
+        optimizer.load_state_dict(ck["optimizer"])
+        scheduler.load_state_dict(ck["scheduler"])
+        if "scaler" in ck:
+            scaler.load_state_dict(ck["scaler"])
+        best_loss = float(ck.get("best_loss", float("inf")))
+        start_ep = int(ck.get("epoch", 0)) + 1
+        print(f"[CausalTrain] Resuming from epoch {start_ep}/{epochs} (best_loss={best_loss:.4f})")
+
+    for ep in range(start_ep, epochs + 1):
         model.train()
         ep_loss = 0.0
+        stepped = False
         for batch in train_loader:
             ctx = batch["static_ctx"].to(device)
             wui = batch["wui_value"].to(device)
@@ -207,9 +230,23 @@ def train_causal_world_model(
         avg_l = ep_loss / max(1, len(train_loader))
         if avg_l < best_loss:
             best_loss = avg_l
-            torch.save({"model": model.state_dict(), "epoch": ep, "loss": best_loss}, save_path)
+            _atomic_torch_save({"model": model.state_dict(), "epoch": ep, "loss": best_loss}, save_path)
+        if resume_path is not None and (ep % max(1, save_every) == 0 or ep == epochs):
+            _atomic_torch_save(
+                {
+                    "epoch": ep,
+                    "model": model.state_dict(),
+                    "optimizer": optimizer.state_dict(),
+                    "scheduler": scheduler.state_dict(),
+                    "scaler": scaler.state_dict(),
+                    "best_loss": best_loss,
+                },
+                resume_path,
+            )
         if ep == 1 or ep % 5 == 0 or ep == epochs:
             print(f"[CausalTrain] Epoch {ep:02d}/{epochs} | Loss={avg_l:.4f}")
+    if resume_path is not None and resume_path.exists():
+        resume_path.unlink(missing_ok=True)
     return best_loss
 
 
@@ -521,11 +558,20 @@ def main() -> None:
     p.add_argument("--multi-domain", action="store_true", help="Mix multi-fuel & 360-deg wind domains with Palisades SH7")
     p.add_argument("--workers", type=int, default=0)
     p.add_argument("--amp", action="store_true")
+    p.add_argument("--resume", action="store_true", help="Resume from rolling epoch checkpoint if interrupted")
+    p.add_argument("--save-every", type=int, default=5, help="Save rolling resume checkpoint every N epochs")
     p.add_argument("--out-dir", type=str, default="./outputs_neural_closed_loop")
     args = p.parse_args()
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    if (
+        args.resume
+        and (out_dir / "neural_closed_loop_report.json").exists()
+        and (out_dir / "satfire_wm_causal_int8.onnx").exists()
+    ):
+        print(f"[Resume] Causal world model & ONNX already complete in {out_dir}, skipping.")
+        return
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
         torch.backends.cudnn.benchmark = True
@@ -562,7 +608,17 @@ def main() -> None:
 
     ckpt_out = out_dir / "best_satfire_wm_causal.pt"
     train_causal_world_model(
-        model, train_loader, args.epochs, args.lr, args.mono_weight, args.amp, device, ckpt_out
+        model,
+        train_loader,
+        args.epochs,
+        args.lr,
+        args.mono_weight,
+        args.amp,
+        device,
+        ckpt_out,
+        resume_path=out_dir / "causal_resume_latest.pt",
+        save_every=max(1, args.save_every),
+        resume=args.resume,
     )
     model.load_state_dict(torch.load(ckpt_out, map_location=device)["model"])
 
