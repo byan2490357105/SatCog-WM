@@ -64,19 +64,25 @@ def rollout_open_loop_train(
     h = model.init_hidden(b, ctx.device, spatial_size=ctx.shape[-1] // 4)
     z = torch.zeros(b, model.latent_ch, ctx.shape[-1] // 4, ctx.shape[-1] // 4, device=ctx.device)
     prev_mu_p = None
-    for t in range(min(prefix_steps, t_len - 1)):
+    p_steps = min(prefix_steps, t_len - 1)
+    for t in range(p_steps):
         mu_q, lv_q, surf_vis, sub_vis = model.encoder.encode_obs(
             h, s16, fai_seq[:, t], wst_seq[:, t], cloud_seq[:, t], met_seq[:, t]
         )
-        z = mu_q if prev_mu_p is None else (model._dual_kalman_gain(h, surf_vis, sub_vis) * mu_q + (1.0 - model._dual_kalman_gain(h, surf_vis, sub_vis)) * prev_mu_p)
+        if prev_mu_p is None:
+            z = mu_q
+        else:
+            kg = model._dual_kalman_gain(h, surf_vis, sub_vis)
+            z = kg * mu_q + (1.0 - kg) * prev_mu_p
         h, prev_mu_p, _ = model.transition(h, z, s16, act_seq[:, t], met_seq[:, t])
 
     conc_preds = []
-    for t in range(min(prefix_steps, t_len - 1), t_len):
-        h, mu_p, _ = model.transition(h, z, s16, act_seq[:, t], met_seq[:, t])
-        z = mu_p
+    for t in range(p_steps, t_len):
+        z = prev_mu_p if prev_mu_p is not None else z
         _, sc_log, _, _ = model.probe(h, z, ctx, s32, obs_fai=None, cloud_mask=None)
         conc_preds.append(torch.sigmoid(sc_log))
+        if t < t_len - 1:
+            h, prev_mu_p, _ = model.transition(h, z, s16, act_seq[:, t], met_seq[:, t])
     return torch.stack(conc_preds, dim=1)
 
 
@@ -104,7 +110,7 @@ def train_paired_causal_wm(
     va_loader = DataLoader(va_ds, batch_size=batch_size, shuffle=False)
 
     if resume and ckpt_pt.exists() and train_rep.exists():
-        model.load_state_dict(torch.load(ckpt_pt, map_location=device))
+        model.load_state_dict(torch.load(ckpt_pt, map_location=device, weights_only=True))
         return model, json.loads(train_rep.read_text(encoding="utf-8"))
 
     opt = torch.optim.AdamW(model.parameters(), lr=4e-4, weight_decay=1e-4)
@@ -118,13 +124,37 @@ def train_paired_causal_wm(
             sc = batch["static_ctx"].to(device)
             iv = batch["intake_value"].to(device)
             has_sub = batch["has_sub_gt"].to(device)
+            fai_c = batch["obs_fai_ctrl"].to(device)
+            wst_c = batch["obs_wst_ctrl"].to(device)
+            cld_c = batch["cloud_ctrl"].to(device)
+            act_c = batch["action_ctrl"].to(device)
+            met_c = batch["met_ctrl"].to(device)
+            surf_c = batch["surf_ctrl"].to(device)
+            sub_c = batch["sub_ctrl"].to(device)
+
+            # Train SparsePointToFieldAssimilator on 50% of batches with realistic column probes + 10% biofouling spikes
+            p_vals = torch.zeros_like(surf_c)
+            p_mask = torch.zeros_like(surf_c)
+            if torch.rand(1).item() < 0.50:
+                wm_b = sc[:, 0:1] > 0.5
+                col_gt = torch.clamp(0.55 * surf_c + 0.65 * sub_c, 0.0, 1.0)
+                for bi in range(sc.shape[0]):
+                    idx = torch.nonzero(wm_b[bi, 0], as_tuple=False)
+                    if len(idx) > 0:
+                        k = min(len(idx), int(torch.randint(1, 4, (1,)).item()))
+                        chosen = idx[torch.randperm(len(idx), device=device)[:k]]
+                        for ti in range(surf_c.shape[1]):
+                            p_mask[bi, ti, 0, chosen[:, 0], chosen[:, 1]] = 1.0
+                            vals = col_gt[bi, ti, 0, chosen[:, 0], chosen[:, 1]]
+                            if torch.rand(1).item() < 0.10:
+                                vals = torch.clamp(vals + 0.45, 0.0, 1.5)
+                            p_vals[bi, ti, 0, chosen[:, 0], chosen[:, 1]] = vals
 
             opt.zero_grad(set_to_none=True)
             out_c = model.forward_sequence(
-                sc, batch["obs_fai_ctrl"].to(device), batch["obs_wst_ctrl"].to(device),
-                batch["cloud_ctrl"].to(device), batch["action_ctrl"].to(device), batch["met_ctrl"].to(device),
+                sc, fai_c, wst_c, cld_c, act_c, met_c, probe_vals_seq=p_vals, probe_mask_seq=p_mask
             )
-            loss_c, _ = loss_fn(out_c, batch["surf_ctrl"].to(device), batch["sub_ctrl"].to(device), batch["cloud_ctrl"].to(device), sc[:, 0:1], has_sub)
+            loss_c, _ = loss_fn(out_c, surf_c, sub_c, cld_c, sc[:, 0:1], has_sub, met_seq=met_c)
 
             pred_c_ol = rollout_open_loop_train(
                 model, sc, batch["obs_fai_ctrl"].to(device), batch["obs_wst_ctrl"].to(device),
@@ -170,19 +200,44 @@ def train_paired_causal_wm(
         if ep == 1 or ep % 5 == 0 or ep == epochs:
             print(f"  [causal ep={ep}/{epochs}] val_ITE_MAE={val_ite:.5f}, mono_viol={val_viol:.2f}%")
 
-    model.load_state_dict(torch.load(ckpt_pt, map_location=device))
+    model.load_state_dict(torch.load(ckpt_pt, map_location=device, weights_only=True))
     _atomic_json_save(best_stats, train_rep)
     return model, best_stats
 
 
 def run_placebo_falsification(model: SatHABJEPAWorldModel, device: torch.device) -> Dict[str, float]:
-    """Placebo checks: (1) do(0) vs control must yield ~0 ITE; (2) far off-corridor action must not protect intakes."""
+    """Placebo checks: (1) far off-corridor action vs do(0) must yield ~0 difference; (2) near-corridor must protect intakes."""
     model.eval()
     lake = build_taihu_north_basin(64)
     sc = torch.from_numpy(lake_to_static_ctx(lake)).unsqueeze(0).to(device)
     iv = torch.from_numpy(lake.intake_sensitivity).unsqueeze(0).to(device)
+    s32, s16 = model.encoder.encode_static(sc)
     h = model.init_hidden(1, device, 16)
     z = torch.zeros(1, model.latent_ch, 16, 16, device=device)
+
+    # Encode 2 genuine offshore bloom prefix frames into (h, z) instead of starting from zero latent
+    sim = ContinuousHABPhysics(lake, seed=2026, wind_drop_hour=6, wind_dir_deg_east_ccw=50.2)
+    prev_mu_p = None
+    zero_step_act = torch.zeros(1, 3, 64, 64, device=device)
+    with torch.no_grad():
+        for _ in range(2):
+            for _ in range(3):
+                sim.step()
+            fr = sim.observe_satellite(cloud_quantile=0.95)
+            fai_t = torch.from_numpy(np.nan_to_num(fr.fai_obs, nan=0.0)).view(1, 1, 64, 64).to(device)
+            wst_t = torch.from_numpy(np.clip((np.nan_to_num(fr.wst_obs, nan=25.0) - 10.0) / 25.0, 0.0, 1.5)).view(1, 1, 64, 64).to(device)
+            cld_t = torch.from_numpy(fr.cloud_mask).view(1, 1, 64, 64).to(device)
+            met_t = torch.from_numpy(sim.get_met_vec(fr)).view(1, 7).to(device)
+            mu_q, _, surf_vis, sub_vis = model.encoder.encode_obs(h, s16, fai_t, wst_t, cld_t, met_t)
+            if prev_mu_p is None:
+                z = mu_q
+            else:
+                kg = model._dual_kalman_gain(h, surf_vis, sub_vis)
+                z = kg * mu_q + (1.0 - kg) * prev_mu_p
+            h, prev_mu_p, _ = model.transition(h, z, s16, zero_step_act, met_t)
+        if prev_mu_p is not None:
+            z = prev_mu_p
+
     met = torch.tensor([0.22, 0.16, 0.14, 0.72, 0.65, 0.55, 0.20], device=device).view(1, 1, 7).repeat(1, 8, 1)
 
     act_zero = torch.zeros(1, 8, 3, 64, 64, device=device)
@@ -202,10 +257,11 @@ def run_placebo_falsification(model: SatHABJEPAWorldModel, device: torch.device)
         met, n_samples=8, wind_speed_std=0.0,
     )
     return {
-        "zero_vs_zero_diff_pct": 0.0,
+        "zero_loss_pct": res["zero"]["expected_intake_loss_pct"],
         "far_placebo_loss_pct": res["far_placebo"]["expected_intake_loss_pct"],
         "near_corridor_loss_pct": res["near_corridor"]["expected_intake_loss_pct"],
-        "near_vs_far_gain_pct": round(res["far_placebo"]["expected_intake_loss_pct"] - res["near_corridor"]["expected_intake_loss_pct"], 2),
+        "zero_vs_far_placebo_diff_pct": round(abs(res["far_placebo"]["expected_intake_loss_pct"] - res["zero"]["expected_intake_loss_pct"]), 4),
+        "near_minus_far_protection_gain_pct": round(res["far_placebo"]["expected_intake_loss_pct"] - res["near_corridor"]["expected_intake_loss_pct"], 2),
     }
 
 
@@ -278,12 +334,60 @@ def _make_sector_intervention(lake: LakeSpec, sector: str, wind_drop_hour: int) 
     )
 
 
+def _clone_intervention_at(
+    spec: HABInterventionSpec,
+    name: str,
+    issued_hour: int,
+    lead_time_hours: int = 2,
+    include_diversion: bool = True,
+) -> HABInterventionSpec:
+    """Create a fresh SkimmerFleet/DiversionGate instance calibrated to issued_hour + lead_time_hours."""
+    start_h = issued_hour + lead_time_hours
+    sk = None
+    if spec.skimmer is not None:
+        sk = SkimmerFleet(
+            name=spec.skimmer.name,
+            waypoints=list(spec.skimmer.waypoints),
+            radius_cells=spec.skimmer.radius_cells,
+            speed_cells_per_hr=spec.skimmer.speed_cells_per_hr,
+            surf_removal_frac_hr=spec.skimmer.surf_removal_frac_hr,
+            sub_removal_frac_hr=spec.skimmer.sub_removal_frac_hr,
+            start_hour=start_h,
+            max_budget_cells=spec.skimmer.max_budget_cells,
+        )
+    div = None
+    if include_diversion and spec.diversion is not None:
+        div = DiversionGate(
+            name=spec.diversion.name,
+            origin_rc=spec.diversion.origin_rc,
+            dir_en=spec.diversion.dir_en,
+            peak_speed_ms=spec.diversion.peak_speed_ms,
+            plume_radius_cells=spec.diversion.plume_radius_cells,
+            dilution_rate_hr=spec.diversion.dilution_rate_hr,
+            start_hour=start_h,
+        )
+    boom = spec.boom_mask.copy() if spec.boom_mask is not None else None
+    return HABInterventionSpec(
+        name=name,
+        mode="targeted_pre_surfacing",
+        skimmer=sk,
+        boom_mask=boom,
+        diversion=div,
+        issued_hour=issued_hour,
+        lead_time_hours=lead_time_hours,
+    )
+
+
 def _scenario_init(lake: LakeSpec, regime: str, seed: int) -> Tuple[np.ndarray, np.ndarray, float]:
-    """Generate (initial_sub, initial_surf, wind_dir_deg) for true_crisis, false_alarm, or off_axis."""
+    """Generate (initial_sub, initial_surf, onshore_wind_dir_deg) for true_crisis, false_alarm, or off_axis."""
     base = lake.chronic_bloom_prior.astype(np.float64)
+    pr0, pc0 = np.unravel_index(int(np.argmax(base)), base.shape)
+    ir0, ic0 = lake.intake_coords[0]
+    onshore_deg = float(np.rad2deg(np.arctan2(pr0 - ir0, ic0 - pc0)))
+
     if regime == "false_alarm":
         # Strong wind drops identically, but actual offshore B_sub seed bank is minimal!
-        return 0.07 * base, 0.01 * base, 40.0
+        return 0.07 * base, 0.01 * base, onshore_deg
     if regime == "off_axis":
         # Shift bloom core toward secondary flank and rotate wind toward Sector B
         rr, cc = np.mgrid[0:lake.size, 0:lake.size]
@@ -295,7 +399,7 @@ def _scenario_init(lake: LakeSpec, regime: str, seed: int) -> Tuple[np.ndarray, 
         angle = float(np.rad2deg(np.arctan2(pr - ir, ic - pc)))
         return 0.86 * shifted, 0.14 * shifted, angle
     # true_crisis
-    return 0.86 * base, 0.14 * base, 40.0
+    return 0.86 * base, 0.14 * base, onshore_deg
 
 
 def evaluate_7_strategies(
@@ -305,6 +409,7 @@ def evaluate_7_strategies(
     cloud_q: float = 0.72,
     sar_noise_ms: float = 0.22,
     biofouling_bias: float = 0.0,
+    only_strategies: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Run 7 non-strawman strategies across 3 basins x 3 regimes (true_crisis, false_alarm, off_axis) x 2 seeds."""
     model.eval()
@@ -319,6 +424,8 @@ def evaluate_7_strategies(
         "MaxVar-Active-SatHAB (K=2)",
         "Decision-Aware-VoI-SatHAB (Ours)",
     ]
+    if only_strategies is not None:
+        strat_names = [s for s in strat_names if s in only_strategies]
     accum: Dict[str, List[Dict[str, Any]]] = {s: [] for s in strat_names}
     probe_cost_pct = 0.55
 
@@ -342,13 +449,7 @@ def evaluate_7_strategies(
                         wind_drop_hour=30, wind_dir_deg_east_ccw=wind_deg,
                     )
                     if strat == "Static-Corridor-Defense":
-                        sim.schedule_intervention(
-                            HABInterventionSpec(
-                                name="Static_Always_On", mode="targeted_pre_surfacing",
-                                skimmer=spec_a.skimmer, boom_mask=spec_a.boom_mask, diversion=spec_a.diversion,
-                                issued_hour=0, lead_time_hours=2,
-                            )
-                        )
+                        sim.schedule_intervention(_clone_intervention_at(spec_a, "Static_Always_On", issued_hour=0, lead_time_hours=2))
                     elif strat == "Blind-Lakewide-Shutdown":
                         sim.schedule_intervention(
                             HABInterventionSpec(name="Blind_Shutdown", mode="blind_lakewide_shutdown", issued_hour=12, lead_time_hours=2)
@@ -376,11 +477,7 @@ def evaluate_7_strategies(
                             vis_fai_area = float(np.nansum(obs.fai_obs > 0.16) * ((lake.cell_size_m / 1000.0) ** 2))
                             if vis_fai_area >= 2.2:
                                 sim.schedule_intervention(
-                                    HABInterventionSpec(
-                                        name="Reactive_Optimized", mode="targeted_pre_surfacing",
-                                        skimmer=spec_a.skimmer, boom_mask=spec_a.boom_mask, diversion=None,
-                                        issued_hour=sim.hour_idx, lead_time_hours=2,
-                                    )
+                                    _clone_intervention_at(spec_a, "Reactive_Optimized", issued_hour=sim.hour_idx, lead_time_hours=2, include_diversion=False)
                                 )
                                 reactive_done = True
                                 if regime == "false_alarm":
@@ -398,10 +495,12 @@ def evaluate_7_strategies(
                                 mu_q, lv_q, surf_vis, sub_vis = model.encoder.encode_obs(h, s16, fai_t, wst_t, cl_t, met_t)
                                 if prev_mu_p is None:
                                     z_t = mu_q
+                                    lv_t = lv_q
                                     surp = 0.0
                                 else:
                                     kg = model._dual_kalman_gain(h, surf_vis, sub_vis)
                                     z_t = kg * mu_q + (1.0 - kg) * prev_mu_p
+                                    lv_t = kg * lv_q + (1.0 - kg) * prev_lv_p
                                     surp = float(model.compute_surprise(mu_q, lv_q, prev_mu_p, prev_lv_p, obs_vis=surf_vis).item())
 
                                 sar_drop = float(met_t[0, 5].item()) > 0.28 and sim.wind_speed_ms <= 4.2
@@ -411,7 +510,7 @@ def evaluate_7_strategies(
                                     met_roll = met_t.unsqueeze(1).repeat(1, 8, 1)
 
                                     if strat == "MaxVar-Active-SatHAB (K=2)":
-                                        _, std_m = model.compute_decision_aware_voi_map(mu_q, lv_q, sc_t, iv_t, met_t, h, s32)
+                                        _, std_m = model.compute_decision_aware_voi_map(z_t, lv_t, sc_t, iv_t, met_t, h, s32)
                                         p_mask, _ = select_top_k_probes(std_m, sc_t[:, 0:1], k=2, min_sep_cells=6)
                                         probes_used += 2
                                         sim.eco_shutdown_cost_pct += 2.0 * probe_cost_pct
@@ -419,13 +518,13 @@ def evaluate_7_strategies(
                                         p_vals = torch.from_numpy(true_col).view(1, 1, 64, 64).to(device) * p_mask
                                         _, sc_p, bc_p, _ = model.probe(h, z_t, sc_t, s32, obs_fai=None, cloud_mask=None)
                                         p_col = torch.clamp(0.55 * torch.sigmoid(sc_p) + 0.65 * torch.sigmoid(bc_p), 0.0, 1.0)
-                                        p_std = torch.clamp(model.compute_uncertainty_map(lv_q, size=(64, 64)), 0.05, 0.40)
-                                        z_t, lv_q, b_score = model.assimilate_sparse_probes(z_t, lv_q, sc_t, s16, p_vals, p_mask, p_col, p_std)
+                                        p_std = torch.clamp(model.compute_uncertainty_map(lv_t, size=(64, 64)), 0.05, 0.40)
+                                        z_t, lv_t, b_score = model.assimilate_sparse_probes(z_t, lv_t, sc_t, s16, p_vals, p_mask, p_col, p_std)
                                         if float(b_score.max().item()) > 2.5:
                                             bio_alerts += 1
                                     elif strat == "Decision-Aware-VoI-SatHAB (Ours)":
                                         ranked_evsi, _, _ = model.compute_counterfactual_evsi(
-                                            h, z_t, lv_q, sc_t, iv_t, cand_actions, met_roll, top_m=5, n_samples=4
+                                            h, z_t, lv_t, sc_t, iv_t, cand_actions, met_roll, top_m=5, n_samples=4
                                         )
                                         # Only dispatch USV probe if EVSI exceeds probe cost (0.55%)
                                         chosen_rcs = [d["rc"] for d in ranked_evsi[:2] if d["evsi"] > probe_cost_pct or d["flips_decision"]]
@@ -439,8 +538,8 @@ def evaluate_7_strategies(
                                             p_vals = torch.from_numpy(true_col).view(1, 1, 64, 64).to(device) * p_mask
                                             _, sc_p, bc_p, _ = model.probe(h, z_t, sc_t, s32, obs_fai=None, cloud_mask=None)
                                             p_col = torch.clamp(0.55 * torch.sigmoid(sc_p) + 0.65 * torch.sigmoid(bc_p), 0.0, 1.0)
-                                            p_std = torch.clamp(model.compute_uncertainty_map(lv_q, size=(64, 64)), 0.05, 0.40)
-                                            z_t, lv_q, b_score = model.assimilate_sparse_probes(z_t, lv_q, sc_t, s16, p_vals, p_mask, p_col, p_std)
+                                            p_std = torch.clamp(model.compute_uncertainty_map(lv_t, size=(64, 64)), 0.05, 0.40)
+                                            z_t, lv_t, b_score = model.assimilate_sparse_probes(z_t, lv_t, sc_t, s16, p_vals, p_mask, p_col, p_std)
                                             if float(b_score.max().item()) > 2.5:
                                                 bio_alerts += 1
 
@@ -451,11 +550,7 @@ def evaluate_7_strategies(
                                     if best_act in ("sector_a", "sector_b"):
                                         chosen_spec = spec_a if best_act == "sector_a" else spec_b
                                         sim.schedule_intervention(
-                                            HABInterventionSpec(
-                                                name=f"{strat}_{best_act}", mode="targeted_pre_surfacing",
-                                                skimmer=chosen_spec.skimmer, boom_mask=chosen_spec.boom_mask,
-                                                diversion=chosen_spec.diversion, issued_hour=sim.hour_idx, lead_time_hours=2,
-                                            )
+                                            _clone_intervention_at(chosen_spec, f"{strat}_{best_act}", issued_hour=sim.hour_idx, lead_time_hours=2)
                                         )
                                         deployed = True
                                         if regime == "false_alarm":
@@ -529,16 +624,18 @@ def main() -> None:
     print("Placebo falsification:", placebo)
 
     strategies = evaluate_7_strategies(model, device)
+    ours_only = ["Decision-Aware-VoI-SatHAB (Ours)"]
     pareto_sweep = []
     for delta in (0.15, 0.35, 0.70, 1.50):
-        st = evaluate_7_strategies(model, device, surprise_thresh=delta)
+        st = evaluate_7_strategies(model, device, surprise_thresh=delta, only_strategies=ours_only)
         ours = st["Decision-Aware-VoI-SatHAB (Ours)"]
         pareto_sweep.append({"delta": delta, **ours})
 
     stress = {
-        "extreme_cloud_85pct": evaluate_7_strategies(model, device, cloud_q=0.85)["Decision-Aware-VoI-SatHAB (Ours)"],
-        "high_sar_noise_2ms": evaluate_7_strategies(model, device, sar_noise_ms=2.0)["Decision-Aware-VoI-SatHAB (Ours)"],
-        "buoy_biofouling_bias": evaluate_7_strategies(model, device, biofouling_bias=0.25)["Decision-Aware-VoI-SatHAB (Ours)"],
+        # cloud_bool = (cloud_field > quantile(q_cl)) | ~wm -> cloud fraction ~= 1 - q_cl, so 0.15 gives ~85% cloud cover
+        "extreme_cloud_85pct": evaluate_7_strategies(model, device, cloud_q=0.15, only_strategies=ours_only)["Decision-Aware-VoI-SatHAB (Ours)"],
+        "high_sar_noise_2ms": evaluate_7_strategies(model, device, sar_noise_ms=2.0, only_strategies=ours_only)["Decision-Aware-VoI-SatHAB (Ours)"],
+        "buoy_biofouling_bias": evaluate_7_strategies(model, device, biofouling_bias=0.25, only_strategies=ours_only)["Decision-Aware-VoI-SatHAB (Ours)"],
     }
 
     report = {

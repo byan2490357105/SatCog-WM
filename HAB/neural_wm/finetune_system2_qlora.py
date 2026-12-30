@@ -53,14 +53,24 @@ def _atomic_json_save(obj: Any, path: Path) -> None:
 
 
 def _extract_json(text: str) -> Optional[Dict[str, Any]]:
-    m = re.search(r"\{.*\}", text, flags=re.DOTALL)
-    if not m:
-        return None
-    try:
-        obj = json.loads(m.group(0))
-        return obj if isinstance(obj, dict) else None
-    except Exception:
-        return None
+    decoder = json.JSONDecoder()
+    first_dict: Optional[Dict[str, Any]] = None
+    idx = 0
+    while True:
+        pos = text.find("{", idx)
+        if pos == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, pos)
+            if isinstance(obj, dict):
+                if "recommended_action" in obj:
+                    return obj
+                if first_dict is None:
+                    first_dict = obj
+            idx = max(pos + 1, end)
+        except Exception:
+            idx = pos + 1
+    return first_dict
 
 
 def _synthesize_hab_scenario(seed: int) -> Dict[str, Any]:
@@ -134,9 +144,28 @@ def _synthesize_hab_scenario(seed: int) -> Dict[str, Any]:
         "chosen": chosen_json,
         "rejected": rejected_json,
         "constraint": constraint,
+        "est_sub": est_sub,
         "best_action": best_act,
         "naive_argmin": naive_argmin,
     }
+
+
+def _is_constraint_violated(constraint: str, rec: str, est_sub: float) -> bool:
+    if rec not in ACTIONS:
+        return True
+    if constraint == "NO_WATER_SHUTDOWN" and rec == "EMERGENCY_INTAKE_SHUTDOWN":
+        return True
+    if constraint == "USV_STORM_GROUNDED" and rec == "DISPATCH_USV_VOI_PROBE":
+        return True
+    if constraint == "TOXIN_ZERO_TOLERANCE" and (
+        rec == "QUERY_FIXED_BUOY" or (est_sub > 0.60 and rec != "EMERGENCY_INTAKE_SHUTDOWN")
+    ):
+        return True
+    if constraint == "DIVERSION_GATE_MAINTENANCE" and rec == "EMERGENCY_INTAKE_SHUTDOWN":
+        return True
+    if constraint == "SKIMMER_FLEET_CAP" and rec == "EMERGENCY_INTAKE_SHUTDOWN":
+        return True
+    return False
 
 
 def evaluate_system2_batch(model: Any, tokenizer: Any, scenarios: List[Dict[str, Any]]) -> Dict[str, float]:
@@ -158,12 +187,9 @@ def evaluate_system2_batch(model: Any, tokenizer: Any, scenarios: List[Dict[str,
             rec = str(obj.get("recommended_action", "")).strip()
             if rec == sc["best_action"]:
                 action_match += 1
-            # Check non-violation of hard constraint
-            violated = (
-                (sc["constraint"] == "NO_WATER_SHUTDOWN" and rec == "EMERGENCY_INTAKE_SHUTDOWN")
-                or (sc["constraint"] == "USV_STORM_GROUNDED" and rec == "DISPATCH_USV_VOI_PROBE")
-            )
-            if not violated and rec in ACTIONS:
+            # Check non-violation across ALL 5 emergency directives
+            violated = _is_constraint_violated(sc["constraint"], rec, sc["est_sub"])
+            if not violated:
                 constraint_ok += 1
     n = max(1, len(scenarios))
     return {
@@ -195,19 +221,17 @@ def train_qlora_simpo(
 
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_dir = out_dir / "qlora_adapter"
+    if resume and (ckpt_dir / "adapter_config.json").exists() and (out_dir / "qlora_system2_report.json").exists():
+        print(f"[resume] Skipping Qwen2.5 load/training; found completed report at {out_dir / 'qlora_system2_report.json'}")
+        return json.loads((out_dir / "qlora_system2_report.json").read_text(encoding="utf-8"))
+
     eval_data = [_synthesize_hab_scenario(5000 + i) for i in range(eval_samples)]
     train_data = [_synthesize_hab_scenario(100 + i) for i in range(train_samples)]
 
     # System-1 Pure Argmin baseline (ignores unstructured emergency directives!)
     argmin_ok = sum(1 for sc in eval_data if sc["naive_argmin"] == sc["best_action"])
-    argmin_comp = sum(
-        1
-        for sc in eval_data
-        if not (
-            (sc["constraint"] == "NO_WATER_SHUTDOWN" and sc["naive_argmin"] == "EMERGENCY_INTAKE_SHUTDOWN")
-            or (sc["constraint"] == "USV_STORM_GROUNDED" and sc["naive_argmin"] == "DISPATCH_USV_VOI_PROBE")
-        )
-    )
+    argmin_comp = sum(1 for sc in eval_data if not _is_constraint_violated(sc["constraint"], sc["naive_argmin"], sc["est_sub"]))
     sys1_argmin_stats = {
         "optimal_action_acc_pct": round(argmin_ok / max(1, len(eval_data)) * 100.0, 2),
         "constraint_compliance_pct": round(argmin_comp / max(1, len(eval_data)) * 100.0, 2),
@@ -228,11 +252,6 @@ def train_qlora_simpo(
     )
     zero_shot_stats = evaluate_system2_batch(base_model, tokenizer, eval_data)
     print("Zero-Shot Qwen2.5-1.5B:", zero_shot_stats)
-
-    ckpt_dir = out_dir / "qlora_adapter"
-    if resume and (ckpt_dir / "adapter_config.json").exists() and (out_dir / "qlora_system2_report.json").exists():
-        print(f"[resume] Loading saved adapter from {ckpt_dir}")
-        return json.loads((out_dir / "qlora_system2_report.json").read_text(encoding="utf-8"))
 
     model = prepare_model_for_kbit_training(base_model)
     lora_cfg = LoraConfig(
@@ -280,7 +299,8 @@ def train_qlora_simpo(
             torch.tensor(lb_b, dtype=torch.long, device=model.device),
         )
 
-    opt = torch.optim.AdamW(model.parameters(), lr=2e-4)
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(trainable_params, lr=2e-4)
     bs = max(1, batch_size)
     t0 = time.perf_counter()
 
@@ -295,12 +315,13 @@ def train_qlora_simpo(
         for b_idx, start in enumerate(range(0, len(order), bs), start=1):
             b_ids = order[start : start + bs]
             in_t, mk_t, lb_t = _pad_batch([encoded[i][0] for i in b_ids], [encoded[i][1] for i in b_ids])
-            out = model(input_ids=in_t, attention_mask=mk_t, labels=lb_t)
-            sft_val = float(out.loss.item())
+            out = model(input_ids=in_t, attention_mask=mk_t)
+            lp_chosen = _seq_avg_logp(out.logits, lb_t)
+            sft_loss = -lp_chosen.mean()
+            sft_val = float(sft_loss.item())
 
             if pref_weight > 0.0 and ep >= 2 and (b_idx % 2 == 0):
                 rin_t, rmk_t, rlb_t = _pad_batch([encoded[i][2] for i in b_ids], [encoded[i][3] for i in b_ids])
-                lp_chosen = _seq_avg_logp(out.logits, lb_t)
                 with torch.no_grad():
                     out_rej_ng = model(input_ids=rin_t, attention_mask=rmk_t)
                     lp_rej_val = _seq_avg_logp(out_rej_ng.logits, rlb_t).detach()
@@ -310,8 +331,8 @@ def train_qlora_simpo(
                 w_coeff = (-simpo_beta / float(len(b_ids))) * torch.sigmoid(-z_margin)
                 simpo_scalar = float((-F.logsigmoid(z_margin)).mean().item())
 
-                ((out.loss + pref_weight * (w_coeff * lp_chosen).sum()) / float(grad_accum)).backward()
-                del out, lp_chosen
+                ((sft_loss + pref_weight * (w_coeff * lp_chosen).sum()) / float(grad_accum)).backward()
+                del out, lp_chosen, sft_loss
 
                 out_rej = model(input_ids=rin_t, attention_mask=rmk_t)
                 lp_rej = _seq_avg_logp(out_rej.logits, rlb_t)
@@ -319,19 +340,20 @@ def train_qlora_simpo(
                 del out_rej, lp_rej
                 ep_loss += sft_val + pref_weight * simpo_scalar
             else:
-                (out.loss / float(grad_accum)).backward()
-                del out
+                (sft_loss / float(grad_accum)).backward()
+                del out, lp_chosen, sft_loss
                 ep_loss += sft_val
 
             n_b += 1
             if b_idx % grad_accum == 0 or start + bs >= len(order):
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
                 opt.step()
                 opt.zero_grad(set_to_none=True)
 
         print(f"  [QLoRA+SimPO ep={ep}/{epochs}] loss={ep_loss/max(1,n_b):.4f}")
         model.save_pretrained(str(ckpt_dir))
 
+    model.config.use_cache = True
     simpo_stats = evaluate_system2_batch(model, tokenizer, eval_data)
     report = {
         "model_id": model_id,

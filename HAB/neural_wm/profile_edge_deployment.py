@@ -91,8 +91,11 @@ def main() -> None:
     if fp32_path is not None:
         profiles.append({"precision": "FP32", **_profile_onnx(fp32_path, 1, args.warmup, args.iters)})
         profiles.append({"precision": "FP32", **_profile_onnx(fp32_path, 4, args.warmup, args.iters)})
-    profiles.append({"precision": "INT8", **_profile_onnx(int8_path, 1, args.warmup, args.iters)})
-    profiles.append({"precision": "INT8", **_profile_onnx(int8_path, 4, args.warmup, args.iters)})
+    if int8_path.exists():
+        profiles.append({"precision": "INT8", **_profile_onnx(int8_path, 1, args.warmup, args.iters)})
+        profiles.append({"precision": "INT8", **_profile_onnx(int8_path, 4, args.warmup, args.iters)})
+    else:
+        print(f"[warn] INT8 ONNX not found at {int8_path}; profiling FP32 only.")
 
     root = Path(args.results_dir) if args.results_dir else None
     real_rep = _load_json(root / "outputs_real_hab" / "real_hab_benchmark_report.json") if root else None
@@ -119,6 +122,20 @@ def main() -> None:
             f"{r['p95_ms']:.2f} | {r['fps']:.1f} | {r['rollout_5cand_8step_ms']:.1f} |"
         )
     (out_dir / "edge_deployment_summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    tex_lines = [
+        r"\begin{tabular}{lcccccc}",
+        r"\toprule",
+        r"Precision & Threads & Size (MB) & P50 (ms) & P95 (ms) & FPS & 5-Cand $\times$ 8-Step (ms) \\",
+        r"\midrule",
+    ]
+    for r in profiles:
+        tex_lines.append(
+            f"{r['precision']} & {r['threads']} & {r['size_mb']:.3f} & {r['p50_ms']:.2f} & "
+            f"{r['p95_ms']:.2f} & {r['fps']:.1f} & {r['rollout_5cand_8step_ms']:.1f} \\\\"
+        )
+    tex_lines.extend([r"\bottomrule", r"\end{tabular}"])
+    (out_dir / "edge_deployment_table.tex").write_text("\n".join(tex_lines) + "\n", encoding="utf-8")
     print(f"Saved edge profile -> {out_dir / 'edge_deployment_profile.json'}")
 
 

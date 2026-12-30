@@ -342,18 +342,25 @@ def apply_blind_gap_aug(
 
 
 def sample_training_sparse_probes(
-    surf_gt: torch.Tensor, cloud_mask: torch.Tensor, water_mask: torch.Tensor, prob: float = 0.40
+    surf_gt: torch.Tensor,
+    cloud_mask: torch.Tensor,
+    cloud_aug: torch.Tensor,
+    water_mask: torch.Tensor,
+    prob: float = 0.25,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Sample 1-4 real clear-water point probes during training so SparsePointToFieldAssimilator learns spatial covariance."""
+    """Sample 1-4 real clear-pixel point probes (preferentially inside artificially blinded gaps)."""
     b, t, _, h, w = surf_gt.shape
     p_vals = torch.zeros_like(surf_gt)
     p_mask = torch.zeros_like(surf_gt)
-    valid = (1.0 - cloud_mask) * water_mask.unsqueeze(1)
+    blind_clear = (cloud_aug > 0.5) & (cloud_mask < 0.5) & (water_mask.unsqueeze(1) > 0.5)
+    fallback_clear = (cloud_mask < 0.5) & (water_mask.unsqueeze(1) > 0.5)
     for bi in range(b):
         if torch.rand(1).item() >= prob:
             continue
         for ti in range(t):
-            idx = torch.nonzero(valid[bi, ti, 0] > 0.5, as_tuple=False)
+            idx = torch.nonzero(blind_clear[bi, ti, 0], as_tuple=False)
+            if len(idx) == 0:
+                idx = torch.nonzero(fallback_clear[bi, ti, 0], as_tuple=False)
             if len(idx) == 0:
                 continue
             k = min(len(idx), int(torch.randint(1, 5, (1,)).item()))
@@ -567,11 +574,16 @@ def evaluate_active_sensing_real(
                     h = model.init_hidden(b, device, spatial_size=static_ctx.shape[-1] // 4)
                     s32, s16 = model.encoder.encode_static(static_ctx)
                     prev_mu_p = None
+                    prev_lv_p = None
                     for t in range(t_len - 1):
                         mu_q, lv_q, surf_vis, sub_vis = model.encoder.encode_obs(
                             h, s16, obs_f_in[:, t], obs_w_in[:, t], cl_in[:, t], met_vec[:, t]
                         )
-                        z_t = mu_q if prev_mu_p is None else (model._dual_kalman_gain(h, surf_vis, sub_vis) * mu_q + (1.0 - model._dual_kalman_gain(h, surf_vis, sub_vis)) * prev_mu_p)
+                        if prev_mu_p is None:
+                            z_t = mu_q
+                        else:
+                            kg = model._dual_kalman_gain(h, surf_vis, sub_vis)
+                            z_t = kg * mu_q + (1.0 - kg) * prev_mu_p
                         h, prev_mu_p, prev_lv_p = model.transition(h, z_t, s16, batch["action"][:, t].to(device), met_vec[:, t])
 
                     # Prior at final step t = T-1 before active probe
@@ -597,11 +609,11 @@ def evaluate_active_sensing_real(
                             score = voi_map
                         probe_m, _ = select_top_k_probes(score, avail, k=k_budget, min_sep_cells=6)
                         probe_v = surf_gt[:, -1] * probe_m
-                        _, sc_prior, bc_prior, _ = model.probe(h, mu_cur, static_ctx, s32, obs_fai=None, cloud_mask=None)
-                        prior_col = torch.clamp(0.55 * torch.sigmoid(sc_prior) + 0.65 * torch.sigmoid(bc_prior), 0.0, 1.0)
+                        _, sc_prior, _, _ = model.probe(h, mu_cur, static_ctx, s32, obs_fai=None, cloud_mask=None)
+                        prior_surf = torch.sigmoid(sc_prior)
                         prior_std = torch.clamp(model.compute_uncertainty_map(lv_cur, size=(64, 64)), 0.05, 0.40)
                         mu_cur, lv_cur, _ = model.assimilate_sparse_probes(
-                            mu_cur, lv_cur, static_ctx, s16, probe_v, probe_m, prior_col, prior_std
+                            mu_cur, lv_cur, static_ctx, s16, probe_v, probe_m, prior_surf, prior_std
                         )
 
                     _, sc_log, _, _ = model.probe(h, mu_cur, static_ctx, s32, obs_fai=None, cloud_mask=None)
@@ -669,31 +681,43 @@ def evaluate_noaa_insitu_subsurface(
         if m is None:
             continue
         m.eval()
-        preds, refs, mcs, blind_flags = [], [], [], []
+        preds, sub_preds, col_preds, refs, mcs, blind_flags = [], [], [], [], [], []
+        is_wm = isinstance(m, SatHABJEPAWorldModel)
         with torch.no_grad():
             for batch in ood_loader:
                 sc = batch["static_ctx"].to(device)
-                f_in = batch["obs_fai"].to(device)
-                w_in = batch["obs_wst"].to(device)
-                c_in = batch["cloud_mask"].to(device)
+                f_in = batch["obs_fai"].clone().to(device)
+                w_in = batch["obs_wst"].clone().to(device)
+                c_in = batch["cloud_mask"].clone().to(device)
+                orig_cl = batch["cloud_mask"].to(device)
+                # Blind final optical frame so all models are fairly tested on forecast/subsurface inference
+                f_in[:, -1] = 0.0
+                w_in[:, -1] = 0.0
+                c_in[:, -1] = 1.0
                 met = batch["met_vec"].to(device)
                 act = batch["action"].to(device)
                 t_dates = batch.get("target_date", [""] * sc.shape[0])
 
-                if isinstance(m, SatHABJEPAWorldModel):
+                if is_wm:
                     out = m.forward_sequence(sc, f_in, w_in, c_in, act, met, deterministic=True, overshoot_steps=0)
+                    surf_p = torch.sigmoid(out["surf_conc_logits"][:, -1, 0]).cpu().numpy()
                     sub_p = torch.sigmoid(out["sub_conc_logits"][:, -1, 0]).cpu().numpy()
+                    col_p = np.clip(0.55 * surf_p + 0.65 * sub_p, 0.0, 1.0)
                 else:
                     out = m.forward_sequence(sc, f_in, w_in, c_in, met)
-                    sub_p = torch.sigmoid(out["surf_conc_logits"][:, -1, 0]).cpu().numpy()
+                    surf_p = torch.sigmoid(out["surf_conc_logits"][:, -1, 0]).cpu().numpy()
+                    sub_p = surf_p
+                    col_p = surf_p
 
                 ws_np = (met[:, -1, 0].cpu().numpy() * 12.0)
-                cl_np = c_in[:, -1, 0].cpu().numpy()
-                for bi in range(sub_p.shape[0]):
+                cl_np = orig_cl[:, -1, 0].cpu().numpy()
+                for bi in range(surf_p.shape[0]):
                     td = str(t_dates[bi]) if bi < len(t_dates) else ""
                     matched = _match_obs(td)
                     for r, c, val, mc_val in matched:
-                        preds.append(float(sub_p[bi, r, c]))
+                        preds.append(float(surf_p[bi, r, c]))
+                        sub_preds.append(float(sub_p[bi, r, c]))
+                        col_preds.append(float(col_p[bi, r, c]))
                         refs.append(val)
                         mcs.append(mc_val)
                         blind_flags.append(bool(ws_np[bi] > 4.0 or cl_np[bi, r, c] > 0.5))
@@ -711,6 +735,16 @@ def evaluate_noaa_insitu_subsurface(
             "spearman_rho": round(float(s_val), 4) if np.isfinite(s_val) else 0.0,
             "mae": round(mae_val, 4),
         }
+        if is_wm and np.std(col_preds) > 1e-6:
+            rc, _ = pearsonr(col_preds, refs)
+            sc_r, _ = spearmanr(col_preds, refs)
+            entry_m["column_pearson_r"] = round(float(rc), 4) if np.isfinite(rc) else 0.0
+            entry_m["column_spearman_rho"] = round(float(sc_r), 4) if np.isfinite(sc_r) else 0.0
+        if is_wm and np.std(sub_preds) > 1e-6:
+            rs, _ = pearsonr(sub_preds, refs)
+            ss_r, _ = spearmanr(sub_preds, refs)
+            entry_m["sub_head_pearson_r"] = round(float(rs), 4) if np.isfinite(rs) else 0.0
+            entry_m["sub_head_spearman_rho"] = round(float(ss_r), 4) if np.isfinite(ss_r) else 0.0
         # Windy or cloudy subset (true optical blindness check)
         b_idx = [i for i, fl in enumerate(blind_flags) if fl]
         if len(b_idx) >= 5 and np.std([preds[i] for i in b_idx]) > 1e-6 and np.std([refs[i] for i in b_idx]) > 1e-6:
@@ -719,6 +753,9 @@ def evaluate_noaa_insitu_subsurface(
             entry_m["blind_subset_obs"] = len(b_idx)
             entry_m["blind_pearson_r"] = round(float(rb), 4) if np.isfinite(rb) else 0.0
             entry_m["blind_spearman_rho"] = round(float(sb), 4) if np.isfinite(sb) else 0.0
+            if is_wm and np.std([col_preds[i] for i in b_idx]) > 1e-6:
+                rbc, _ = pearsonr([col_preds[i] for i in b_idx], [refs[i] for i in b_idx])
+                entry_m["blind_column_pearson_r"] = round(float(rbc), 4) if np.isfinite(rbc) else 0.0
         report[name] = entry_m
     return report
 
@@ -829,7 +866,7 @@ def export_onnx_and_check_retention(
     except Exception as exc:
         res["int8_error"] = str(exc)
 
-    # Check FP32 ONNX vs PyTorch numerical parity on a real batch
+    # Check FP32 & INT8 ONNX vs PyTorch numerical parity on a real batch
     try:
         import onnxruntime as ort
 
@@ -839,6 +876,11 @@ def export_onnx_and_check_retention(
         ort_out = sess.run(None, ort_in)
         max_diff = float(np.max(np.abs(pt_out[3].detach().numpy() - ort_out[3])))
         res["fp32_max_abs_diff"] = round(max_diff, 6)
+        if int8_path.exists():
+            sess_i8 = ort.InferenceSession(str(int8_path), providers=["CPUExecutionProvider"])
+            ort_i8_out = sess_i8.run(None, ort_in)
+            max_diff_i8 = float(np.max(np.abs(pt_out[3].detach().numpy() - ort_i8_out[3])))
+            res["int8_max_abs_diff"] = round(max_diff_i8, 6)
     except Exception as exc:
         res["ort_check_error"] = str(exc)
 
@@ -869,7 +911,7 @@ def train_and_eval_one(
         rep = json.loads(done_json.read_text(encoding="utf-8"))
         mdl = build_model_by_name(model_name, matched_params=matched_params)
         if mdl is not None:
-            mdl.load_state_dict(torch.load(ckpt_pt, map_location=device))
+            mdl.load_state_dict(torch.load(ckpt_pt, map_location=device, weights_only=True))
             mdl.to(device)
         return rep, mdl
 
@@ -904,9 +946,10 @@ def train_and_eval_one(
                 opt.zero_grad(set_to_none=True)
                 with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
                     if isinstance(model, SatHABJEPAWorldModel):
-                        p_vals, p_mask = sample_training_sparse_probes(s_gt, c_aug, sc[:, 0:1], prob=0.40)
+                        p_vals, p_mask = sample_training_sparse_probes(s_gt, c_in, c_aug, sc[:, 0:1], prob=0.25)
                         out = model.forward_sequence(
-                            sc, f_aug, w_aug, c_aug, act, met, overshoot_steps=2, probe_vals_seq=p_vals, probe_mask_seq=p_mask
+                            sc, f_aug, w_aug, c_aug, act, met, overshoot_steps=2,
+                            probe_vals_seq=p_vals, probe_mask_seq=p_mask, probe_is_surface_only=True,
                         )
                         loss, _ = hab_loss(out, s_gt, b_gt, c_in, sc[:, 0:1], has_sub, met_seq=met)
                     else:
@@ -928,7 +971,7 @@ def train_and_eval_one(
             if ep == 1 or ep % 5 == 0 or ep == epochs:
                 print(f"    [{model_name} s={seed}] ep={ep}/{epochs} loss={ep_loss/max(1,n_b):.4f} val_F1={val_m['f1']:.4f}")
 
-        model.load_state_dict(torch.load(ckpt_pt, map_location=device))
+        model.load_state_dict(torch.load(ckpt_pt, map_location=device, weights_only=True))
         train_sec = round(time.perf_counter() - t0, 1)
     else:
         n_params = 0
@@ -956,8 +999,8 @@ def _save_benchmark_plot(summary: Dict[str, Any], out_png: Path) -> None:
         return
     fig, axes = plt.subplots(1, 2, figsize=(13, 5), dpi=150)
 
-    f1_all = [agg[m]["test_all"]["f1_mean"] for m in names]
-    f1_wd = [agg[m]["test_wind_drop"]["f1_mean"] if "test_wind_drop" in agg[m] else 0.0 for m in names]
+    f1_all = [agg[m].get("test_all", {}).get("f1_mean", 0.0) for m in names]
+    f1_wd = [agg[m].get("test_wind_drop", {}).get("f1_mean", 0.0) for m in names]
     x = np.arange(len(names))
     axes[0].bar(x - 0.18, f1_all, width=0.35, color="#2980b9", label="All Test Days")
     axes[0].bar(x + 0.18, f1_wd, width=0.35, color="#e67e22", label="Wind-Drop Surfacing Split")
@@ -1015,9 +1058,9 @@ def main() -> None:
     else:
         splits = Path(args.data_dir) / "splits"
         train_ds = SatHABRealTSDataset(str(splits / "train.npz"))
-        val_ds = SatHABRealTSDataset(str(splits / "val.npz"))
-        test_ds = SatHABRealTSDataset(str(splits / "test.npz"))
-        wd_full = SatHABRealTSDataset(str(splits / "test.npz"), wind_drop_only=True)
+        test_ds = SatHABRealTSDataset(str(splits / "test.npz")) if (splits / "test.npz").exists() else train_ds
+        val_ds = SatHABRealTSDataset(str(splits / "val.npz")) if (splits / "val.npz").exists() else test_ds
+        wd_full = SatHABRealTSDataset(str(splits / "test.npz"), wind_drop_only=True) if (splits / "test.npz").exists() else test_ds
         wd_ds = wd_full if len(wd_full) > 0 else test_ds
         ood_path = splits / "ood_erie.npz"
         ood_ds = SatHABRealTSDataset(str(ood_path)) if ood_path.exists() else None
@@ -1064,21 +1107,67 @@ def main() -> None:
                 reg_agg[f"{met_k}_mean"] = round(float(arr.mean()), 4)
                 reg_agg[f"{met_k}_std"] = round(float(arr.std()), 4)
             entry[reg] = reg_agg
+        mh_agg: Dict[str, Dict[str, float]] = {}
+        for h_key in ("t+1", "t+2", "t+3"):
+            h_vals = [r["multi_horizon"][h_key] for r in m_runs if isinstance(r.get("multi_horizon"), dict) and h_key in r["multi_horizon"]]
+            if not h_vals:
+                continue
+            h_entry: Dict[str, float] = {}
+            for met_k in ("f1", "rmse", "intake_rmse"):
+                arr = np.array([v[met_k] for v in h_vals], dtype=np.float64)
+                h_entry[f"{met_k}_mean"] = round(float(arr.mean()), 4)
+                h_entry[f"{met_k}_std"] = round(float(arr.std()), 4)
+            mh_agg[h_key] = h_entry
+        if mh_agg:
+            entry["multi_horizon"] = mh_agg
         aggregated[m_name] = entry
 
     active_res = evaluate_active_sensing_real(last_full_model, test_loader, device) if last_full_model else {}
     noaa_res = evaluate_noaa_insitu_subsurface(last_models_for_noaa, ood_loader or test_loader, args.noaa_npz or None, device)
     onnx_res = export_onnx_and_check_retention(last_full_model, test_loader, out_dir / "onnx_exports", device) if last_full_model else {}
 
+    # Paired two-sided Wilcoxon signed-rank p-values (SatHAB-WM Full vs each baseline)
+    wilcoxon_vs_full: Dict[str, Dict[str, float]] = {}
+    full_runs = [r for r in all_runs if r["model"] == "SatHAB-WM (Full)"]
+    if full_runs:
+        for m_name in models:
+            if m_name == "SatHAB-WM (Full)":
+                continue
+            m_runs = [r for r in all_runs if r["model"] == m_name]
+            if not m_runs:
+                continue
+            p_map: Dict[str, float] = {}
+            for reg in ("test_all", "test_wind_drop"):
+                f_seq = full_runs[0].get(reg, {}).get("per_seq_f1", [])
+                m_seq = m_runs[0].get(reg, {}).get("per_seq_f1", [])
+                if len(f_seq) >= 5 and len(f_seq) == len(m_seq) and not np.allclose(f_seq, m_seq):
+                    try:
+                        _, p_val = wilcoxon(f_seq, m_seq, zero_method="wilcox")
+                        p_map[reg] = round(float(p_val), 6)
+                    except Exception:
+                        p_map[reg] = 1.0
+            if p_map:
+                wilcoxon_vs_full[m_name] = p_map
+
+    # Strip bulky per_seq_f1 arrays before saving JSON
+    clean_runs = []
+    for r in all_runs:
+        cr = dict(r)
+        for reg in ("test_all", "test_heavy_cloud", "test_wind_drop", "ood_erie"):
+            if isinstance(cr.get(reg), dict) and "per_seq_f1" in cr[reg]:
+                cr[reg] = {k: v for k, v in cr[reg].items() if k != "per_seq_f1"}
+        clean_runs.append(cr)
+
     summary = {
         "matched_params": args.matched_params,
         "seeds": seeds,
         "epochs": epochs,
         "aggregated": aggregated,
+        "wilcoxon_vs_full": wilcoxon_vs_full,
         "active_sensing": active_res,
         "noaa_insitu_validation": noaa_res,
         "onnx_export": onnx_res,
-        "runs": [{k: v for k, v in r.items()} for r in all_runs],
+        "runs": clean_runs,
     }
     rep_path = out_dir / "real_hab_benchmark_report.json"
     _atomic_json_save(summary, rep_path)

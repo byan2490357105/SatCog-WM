@@ -111,13 +111,14 @@ class HABSyntheticSmokeDataset(Dataset):
         self.num_items = num_items
         self.seq_len = seq_len
         self.size = size
-        self.rng = np.random.default_rng(seed)
+        self.seed = int(seed)
+        self.rng = np.random.default_rng(self.seed)
 
     def __len__(self) -> int:
         return self.num_items
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
-        g = torch.Generator().manual_seed(idx + 17)
+        g = torch.Generator().manual_seed(self.seed * 10007 + idx + 17)
         s = self.size
         t = self.seq_len
         static_ctx = torch.rand(5, s, s, generator=g)

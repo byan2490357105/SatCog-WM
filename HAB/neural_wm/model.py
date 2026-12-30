@@ -19,7 +19,7 @@ Domain-specific inductive biases tailored to the cyanobacterial vertical migrati
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -564,8 +564,13 @@ class SatHABJEPAWorldModel(nn.Module):
         voi_map, std_map = self.compute_decision_aware_voi_map(
             mu, logvar, static_ctx, intake_value, met_seq[:, 0], h, s32
         )
+        crn_noise = torch.randn(
+            n_samples, met_seq.shape[1], self.latent_ch, h.shape[-2], h.shape[-1], device=h.device, dtype=h.dtype
+        )
+        crn_wind = torch.randn(n_samples, met_seq.shape[1], 1, device=h.device, dtype=h.dtype) * 0.08
         base_pols = self.evaluate_counterfactual_policy(
-            h, mu, static_ctx, intake_value, candidate_actions, met_seq, n_samples=n_samples
+            h, mu, static_ctx, intake_value, candidate_actions, met_seq,
+            n_samples=n_samples, shared_noise=crn_noise, shared_wind_noise=crn_wind,
         )
         best_base = min(base_pols.items(), key=lambda kv: kv[1]["score"])
         best_base_name, r0 = best_base[0], best_base[1]["score"]
@@ -589,10 +594,12 @@ class SatHABJEPAWorldModel(nn.Module):
             mu_lo, _, _ = self.assimilate_sparse_probes(mu, logvar, static_ctx, s16, y_lo, pm, prior_col, p_std_64)
 
             pol_hi = self.evaluate_counterfactual_policy(
-                h, mu_hi, static_ctx, intake_value, candidate_actions, met_seq, n_samples=n_samples
+                h, mu_hi, static_ctx, intake_value, candidate_actions, met_seq,
+                n_samples=n_samples, shared_noise=crn_noise, shared_wind_noise=crn_wind,
             )
             pol_lo = self.evaluate_counterfactual_policy(
-                h, mu_lo, static_ctx, intake_value, candidate_actions, met_seq, n_samples=n_samples
+                h, mu_lo, static_ctx, intake_value, candidate_actions, met_seq,
+                n_samples=n_samples, shared_noise=crn_noise, shared_wind_noise=crn_wind,
             )
             best_hi_name, r_hi = min(pol_hi.items(), key=lambda kv: kv[1]["score"])[0], min(v["score"] for v in pol_hi.values())
             best_lo_name, r_lo = min(pol_lo.items(), key=lambda kv: kv[1]["score"])[0], min(v["score"] for v in pol_lo.values())
@@ -621,6 +628,7 @@ class SatHABJEPAWorldModel(nn.Module):
         overshoot_steps: int = 2,
         probe_vals_seq: Optional[torch.Tensor] = None,
         probe_mask_seq: Optional[torch.Tensor] = None,
+        probe_is_surface_only: bool = False,
     ) -> Dict[str, torch.Tensor]:
         b, t_len = obs_fai_seq.shape[:2]
         h = self.init_hidden(b, static_ctx.device, spatial_size=static_ctx.shape[-1] // 4)
@@ -657,12 +665,25 @@ class SatHABJEPAWorldModel(nn.Module):
 
             # Single unified sparse point-to-field Bayesian probe update (consistent between train & test)
             if probe_vals_seq is not None and probe_mask_seq is not None:
+                if bool((probe_mask_seq[:, t] > 0.5).any()):
+                    with torch.no_grad():
+                        _, sc_prior, bc_prior, _ = self.probe(h, z_sat, static_ctx, s32, obs_fai=None, cloud_mask=None)
+                        if probe_is_surface_only:
+                            prior_col = torch.sigmoid(sc_prior)
+                        else:
+                            prior_col = torch.clamp(0.55 * torch.sigmoid(sc_prior) + 0.65 * torch.sigmoid(bc_prior), 0.0, 1.0)
+                        prior_std = torch.clamp(self.compute_uncertainty_map(lv_sat, size=static_ctx.shape[-2:]), 0.05, 0.40)
+                else:
+                    prior_col, prior_std = None, None
                 z_t, lv_q, _ = self.point_assimilator(
-                    z_sat, lv_sat, static_ctx, s16, probe_vals_seq[:, t], probe_mask_seq[:, t]
+                    z_sat, lv_sat, static_ctx, s16, probe_vals_seq[:, t], probe_mask_seq[:, t],
+                    prior_pred_64=prior_col, prior_std_64=prior_std,
                 )
             else:
                 z_t = z_sat
                 lv_q = lv_sat
+            if t == 0:
+                z0_state = z_t
 
             # Causal RSSM alignment: decode step t from (h_t, z_t), then transition t -> t+1
             s_log, sc_log, bc_log, f_pred = self.probe(
@@ -721,6 +742,7 @@ class SatHABJEPAWorldModel(nn.Module):
         action_seq: torch.Tensor,
         met_seq: torch.Tensor,
         deterministic: bool = True,
+        noise_seq: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """Pure latent counterfactual rollout for on-board skimmer/boom/diversion MPC."""
         s32, s16 = self.encoder.encode_static(static_ctx)
@@ -728,7 +750,12 @@ class SatHABJEPAWorldModel(nn.Module):
         surf_probs, surf_concs, sub_concs = [], [], []
         for t in range(action_seq.shape[1]):
             h, mu_p, lv_p = self.transition(h, z, s16, action_seq[:, t], met_seq[:, t])
-            z = self.reparameterize(mu_p, lv_p, deterministic=deterministic)
+            if deterministic:
+                z = mu_p
+            elif noise_seq is not None:
+                z = mu_p + torch.exp(0.5 * lv_p) * noise_seq[:, t]
+            else:
+                z = self.reparameterize(mu_p, lv_p, deterministic=False)
             s_log, sc_log, bc_log, _ = self.probe(h, z, static_ctx, s32, obs_fai=None, cloud_mask=None)
             surf_probs.append(torch.sigmoid(s_log))
             surf_concs.append(torch.sigmoid(sc_log))
@@ -750,25 +777,41 @@ class SatHABJEPAWorldModel(nn.Module):
         met_seq: torch.Tensor,
         n_samples: int = 16,
         wind_speed_std: float = 0.08,
+        shared_noise: Optional[torch.Tensor] = None,
+        shared_wind_noise: Optional[torch.Tensor] = None,
     ) -> Dict[str, Dict[str, float]]:
         """Evaluate candidate intake defense plans using CVaR_85 tail risk & Net Intake Protection %."""
-        h_rep = h_init.repeat(n_samples, 1, 1, 1)
-        z_rep = z_init.repeat(n_samples, 1, 1, 1)
-        ctx_rep = static_ctx.repeat(n_samples, 1, 1, 1)
-        intake_norm = intake_value / (intake_value.sum() + 1e-8)
+        h_rep = h_init[:1].repeat(n_samples, 1, 1, 1)
+        z_rep = z_init[:1].repeat(n_samples, 1, 1, 1)
+        ctx_rep = static_ctx[:1].repeat(n_samples, 1, 1, 1)
+        iv_2d = intake_value.squeeze()
+        if iv_2d.dim() > 2:
+            iv_2d = iv_2d[0]
+        intake_norm = (iv_2d / (iv_2d.sum() + 1e-8)).view(1, 1, iv_2d.shape[-2], iv_2d.shape[-1])
 
-        met_rep = met_seq.repeat(n_samples, 1, 1)
-        if wind_speed_std > 0.0:
-            noise = torch.randn_like(met_rep[:, :, :1]) * wind_speed_std
-            met_rep[:, :, :1] = torch.clamp(met_rep[:, :, :1] + noise, 0.02, 1.5)
+        met_rep = met_seq[:1].repeat(n_samples, 1, 1)
+        if wind_speed_std > 0.0 or shared_wind_noise is not None:
+            old_ws = met_rep[:, :, :1].clone()
+            noise = shared_wind_noise if shared_wind_noise is not None else (torch.randn_like(old_ws) * wind_speed_std)
+            new_ws = torch.clamp(old_ws + noise, 0.02, 1.5)
+            ws_scale = new_ws / (old_ws + 1e-6)
+            met_rep[:, :, :1] = new_ws
+            met_rep[:, :, 1:3] = torch.clamp(met_rep[:, :, 1:3] * ws_scale, -1.5, 1.5)
+
+        t_hor = met_seq.shape[1]
+        noise_seq = (
+            shared_noise
+            if shared_noise is not None
+            else torch.randn(n_samples, t_hor, self.latent_ch, h_rep.shape[-2], h_rep.shape[-1], device=h_rep.device, dtype=h_rep.dtype)
+        )
 
         results: Dict[str, Dict[str, float]] = {}
         for name, (act_seq, eco_cost_pct) in candidate_actions.items():
-            act_rep = act_seq.repeat(n_samples, 1, 1, 1, 1)
-            roll = self.imagine_rollout(h_rep, z_rep, ctx_rep, act_rep, met_rep, deterministic=False)
+            act_rep = act_seq[:1].repeat(n_samples, 1, 1, 1, 1)
+            roll = self.imagine_rollout(h_rep, z_rep, ctx_rep, act_rep, met_rep, deterministic=False, noise_seq=noise_seq)
             # (n_samples, T, H, W)
             surf = roll["surf_concs"][:, :, 0]
-            intake_series = (surf * intake_norm.unsqueeze(0).unsqueeze(0)).sum(dim=(-2, -1))
+            intake_series = (surf * intake_norm).sum(dim=(-2, -1))  # guaranteed (n_samples, T)
             peak_scum = intake_series.max(dim=1)[0]
             cum_scum = intake_series.sum(dim=1)
             losses = torch.clamp(30.0 * cum_scum + 48.0 * peak_scum, max=85.0)
@@ -870,10 +913,12 @@ class SatHABJEPALoss(nn.Module):
                 col_drift = torch.abs(col_curr.mean(dim=(2, 3, 4), keepdim=True) - col_prev.mean(dim=(2, 3, 4), keepdim=True))
                 mass_cons_loss = ((excess_surfacing + 0.5 * col_drift) * wd_mask).sum() / (wd_mask.sum() + 1e-6)
 
-        # Coarse 16x16 FAI self-supervised consistency
-        fai_gt_16 = F.avg_pool2d(surf_gt.flatten(0, 1), kernel_size=4, stride=4).view_as(out["fai_preds"])
+        # Coarse 16x16 FAI self-supervised consistency (masked average excludes cloud-edge zeros)
+        cm_flat = clear_m.flatten(0, 1)
+        sg_flat = torch.clamp(surf_gt, 0.0, 1.0).flatten(0, 1)
+        fai_gt_16 = (F.avg_pool2d(sg_flat * cm_flat, 4, 4) / (F.avg_pool2d(cm_flat, 4, 4) + 1e-6)).view_as(out["fai_preds"])
         vis_16 = out["obs_vis"]
-        fai_mse = (((out["fai_preds"] - torch.clamp(fai_gt_16, 0.0, 1.0)) ** 2) * vis_16).sum() / (vis_16.sum() + 1e-6)
+        fai_mse = (((out["fai_preds"] - fai_gt_16) ** 2) * vis_16).sum() / (vis_16.sum() + 1e-6)
 
         # DreamerV3-style KL balancing over t >= 1
         if out["mu_post"].shape[1] > 1:

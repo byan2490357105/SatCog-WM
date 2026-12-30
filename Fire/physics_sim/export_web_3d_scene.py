@@ -266,18 +266,34 @@ class OnnxDeployedWorldModel:
 
         unocc = smoke_8x8 < 0.5
         innov = goes_8x8 - goes_pred
-        sw_pos = float(np.maximum(0.0, innov[3:, :5])[unocc[3:, :5]].mean()) if np.any(unocc[3:, :5]) else 0.0
+        pos_map = np.maximum(0.0, innov) * unocc.astype(np.float32)
+        pos_innov = float(pos_map[unocc].mean()) if np.any(unocc) else 0.0
 
         if len(self._calm_kls) < 5:
             self._calm_kls.append(raw_kl)
             self.kl_ref = max(0.06, float(np.mean(self._calm_kls)))
 
-        scaled_surprise = float(np.clip((raw_kl / max(0.06, self.kl_ref)) * 1.15 + 4.5 * sw_pos, 0.15, 2.95))
-        if scaled_surprise > 1.35 and sw_pos > 0.008:
+        scaled_surprise = float(np.clip((raw_kl / max(0.06, self.kl_ref)) * 1.15 + 4.5 * pos_innov, 0.15, 2.95))
+        if scaled_surprise > 1.35 and pos_innov > 0.008:
             self.est_wind_mph = float(min(92.0, self.est_wind_mph + 22.0))
-            self.est_wr, self.est_wc = 0.71, -0.70
+            if float(pos_map.sum()) > 1e-4 and float(goes_pred.sum()) > 1e-4:
+                rr8, cc8 = np.mgrid[0:8, 0:8]
+                pred_w = np.maximum(0.0, goes_pred)
+                p_sum = float(pred_w.sum()) + 1e-6
+                pr_c = float((rr8 * pred_w).sum()) / p_sum
+                pc_c = float((cc8 * pred_w).sum()) / p_sum
+                i_sum = float(pos_map.sum()) + 1e-6
+                ir_c = float((rr8 * pos_map).sum()) / i_sum
+                ic_c = float((cc8 * pos_map).sum()) / i_sum
+                dr, dc = ir_c - pr_c, ic_c - pc_c
+                disp = float(np.hypot(dr, dc))
+                if disp > 0.5:
+                    nr, nc = 0.65 * self.est_wr + 0.35 * (dr / disp), 0.65 * self.est_wc + 0.35 * (dc / disp)
+                    nn = float(np.hypot(nr, nc))
+                    if nn > 1e-6:
+                        self.est_wr, self.est_wc = nr / nn, nc / nn
 
-        return scaled_surprise, sw_pos, raw_kl
+        return scaled_surprise, pos_innov, raw_kl
 
     def sync_on_wakeup(self, goes_8x8: np.ndarray, smoke_8x8: np.ndarray) -> None:
         if self._calm_kls:
@@ -321,7 +337,7 @@ class OnnxDeployedWorldModel:
         ]
         zeros_goes = np.zeros((8, 8), dtype=np.float32)
         ones_smoke = np.ones((8, 8), dtype=np.float32)
-        wind_vec = self._format_wind(85.0, 0.71, -0.70)
+        wind_vec = self._format_wind(max(70.0, self.est_wind_mph), self.est_wr, self.est_wc)
 
         neural_results: List[Tuple[float, str, List[Tuple[int, int]], int, float]] = []
         for name, pts, width in candidates:
@@ -383,8 +399,14 @@ class OnnxDeployedWorldModel:
         else:
             wr_ctr, wc_ctr = 0.72 * n, 0.28 * n
 
-        src_mask = active_mask if (active_mask is not None and np.any(active_mask)) else (self.last_burned_prob >= 0.35)
+        if active_mask is not None and np.any(active_mask):
+            src_mask = active_mask
+        else:
+            src_mask = (self.last_burned_prob >= 0.35) | (self.last_active_prob >= 0.30)
         f_pts = np.argwhere(src_mask)
+        if len(f_pts) == 0:
+            flat_top = np.argsort(self.last_burned_prob.ravel())[-12:]
+            f_pts = np.column_stack(np.unravel_index(flat_top, (n, n)))
         if len(f_pts) > 0:
             # Bias toward the fire pixels closest to WUI (leading edge)
             dists = np.hypot(f_pts[:, 0] - wr_ctr, f_pts[:, 1] - wc_ctr)

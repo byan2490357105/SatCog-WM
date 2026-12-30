@@ -391,19 +391,24 @@ def evaluate_counterfactual_ite(
         b_sz, t_len = g0.shape[:2]
         h = model.init_hidden(b_sz, device, spatial_size=ctx.shape[-1] // 4)
         z = torch.zeros(b_sz, model.latent_ch, ctx.shape[-1] // 4, ctx.shape[-1] // 4, device=device)
+        burn_logit_mem = model.init_burn_logit(b_sz, device, ctx.shape[-2], ctx.shape[-1])
         prev_mu_p, prev_lv_p = None, None
         for t in range(min(2, t_len - 1)):
             mu_q, lv_q = model.encoder.encode_obs(h, s16, g0[:, t], s0[:, t])
             obs_vis = 1.0 - torch.nn.functional.interpolate(s0[:, t], size=mu_q.shape[-2:], mode="nearest")
             if t == 0 or prev_mu_p is None:
                 z = mu_q
+                prev_bp = torch.zeros_like(burn_logit_mem)
             else:
                 k_g = torch.sigmoid(model.kalman_gate(torch.cat([obs_vis, h], dim=1))) * obs_vis
                 z = k_g * mu_q + (1.0 - k_g) * prev_mu_p
+                prev_bp = torch.sigmoid(burn_logit_mem)
+            _, raw_bl, _ = model.probe(h, z, ctx, s32, g0[:, t], s0[:, t], prev_bp)
+            burn_logit_mem = (burn_logit_mem + torch.nn.functional.softplus(raw_bl - burn_logit_mem)) if (monotone_burned and t > 0) else raw_bl
             h, prev_mu_p, prev_lv_p = model.transition(h, z, s16, a0[:, t], w0[:, t])
 
-        r0 = model.imagine_rollout(h, z, ctx, a0[:, 2:], w0[:, 2:], deterministic=True, monotone_burned=monotone_burned)
-        r1 = model.imagine_rollout(h, z, ctx, a1[:, 2:], w1[:, 2:], deterministic=True, monotone_burned=monotone_burned)
+        r0 = model.imagine_rollout(h, z, ctx, a0[:, 2:], w0[:, 2:], deterministic=True, monotone_burned=monotone_burned, burn_logit_init=burn_logit_mem)
+        r1 = model.imagine_rollout(h, z, ctx, a1[:, 2:], w1[:, 2:], deterministic=True, monotone_burned=monotone_burned, burn_logit_init=burn_logit_mem)
         p_loss0 = (r0["burned_probs"][:, -1, 0] * wui_norm).sum(dim=(-2, -1)) * 100.0
         p_loss1 = (r1["burned_probs"][:, -1, 0] * wui_norm).sum(dim=(-2, -1)) * 100.0
         t_loss0 = (burn0[:, -1, 0] * wui_norm).sum(dim=(-2, -1)) * 100.0
@@ -456,15 +461,20 @@ def evaluate_placebo_causality(
         b_sz, t_len, _, hh, ww = a0.shape[0], g0.shape[1], 1, ctx.shape[-2], ctx.shape[-1]
         h = model.init_hidden(b_sz, device, spatial_size=ww // 4)
         z = torch.zeros(b_sz, model.latent_ch, hh // 4, ww // 4, device=device)
+        burn_logit_mem = model.init_burn_logit(b_sz, device, hh, ww)
         prev_mu_p = None
         for t in range(min(2, t_len - 1)):
             mu_q, _ = model.encoder.encode_obs(h, s16, g0[:, t], s0[:, t])
             obs_vis = 1.0 - torch.nn.functional.interpolate(s0[:, t], size=mu_q.shape[-2:], mode="nearest")
             if t == 0 or prev_mu_p is None:
                 z = mu_q
+                prev_bp = torch.zeros_like(burn_logit_mem)
             else:
                 k_g = torch.sigmoid(model.kalman_gate(torch.cat([obs_vis, h], dim=1))) * obs_vis
                 z = k_g * mu_q + (1.0 - k_g) * prev_mu_p
+                prev_bp = torch.sigmoid(burn_logit_mem)
+            _, raw_bl, _ = model.probe(h, z, ctx, s32, g0[:, t], s0[:, t], prev_bp)
+            burn_logit_mem = (burn_logit_mem + torch.nn.functional.softplus(raw_bl - burn_logit_mem)) if t > 0 else raw_bl
             h, prev_mu_p, _ = model.transition(h, z, s16, a0[:, t], w0[:, t])
 
         # Build placebo firebreak in corner farthest from burned/WUI regions
@@ -480,9 +490,9 @@ def evaluate_placebo_causality(
             a_placebo[bi, 2:, 0, best_c[0]:best_c[0]+4, best_c[1]:best_c[1]+14] = 1.0
             a_placebo[bi, 2:, 1, best_c[0]:best_c[0]+4, best_c[1]:best_c[1]+14] = 0.5
 
-        r_ctrl = model.imagine_rollout(h, z, ctx, a0[:, 2:], w0[:, 2:], deterministic=True)
-        r_plac = model.imagine_rollout(h, z, ctx, a_placebo[:, 2:], w0[:, 2:], deterministic=True)
-        r_tact = model.imagine_rollout(h, z, ctx, a1[:, 2:], w1[:, 2:], deterministic=True)
+        r_ctrl = model.imagine_rollout(h, z, ctx, a0[:, 2:], w0[:, 2:], deterministic=True, burn_logit_init=burn_logit_mem)
+        r_plac = model.imagine_rollout(h, z, ctx, a_placebo[:, 2:], w0[:, 2:], deterministic=True, burn_logit_init=burn_logit_mem)
+        r_tact = model.imagine_rollout(h, z, ctx, a1[:, 2:], w1[:, 2:], deterministic=True, burn_logit_init=burn_logit_mem)
 
         l_ctrl = (r_ctrl["burned_probs"][:, -1, 0] * wui_norm).sum(dim=(-2, -1)) * 100.0
         l_plac = (r_plac["burned_probs"][:, -1, 0] * wui_norm).sum(dim=(-2, -1)) * 100.0
@@ -535,8 +545,7 @@ def run_neural_closed_loop_episode(
 
     static_ctx = torch.from_numpy(terrain_to_static_ctx(terrain))[None, ...].to(device)
     wui_t = torch.from_numpy(terrain.wui_value.astype(np.float32))[None, ...].to(device)
-    _, s16 = model.encoder.encode_static(static_ctx)
-    s32, _ = model.encoder.encode_static(static_ctx)
+    s32, s16 = model.encoder.encode_static(static_ctx)
     h = model.init_hidden(1, device, spatial_size=n // 4)
     burn_logit_mem = model.init_burn_logit(1, device, n, n)
     prev_mu_p, prev_lv_p = None, None
@@ -709,19 +718,21 @@ def main() -> None:
         if args.init_ckpt and Path(args.init_ckpt).exists():
             ck_ab = torch.load(args.init_ckpt, map_location=device)
             model_nomono.load_state_dict(ck_ab["model"] if "model" in ck_ab else ck_ab, strict=False)
-        ab_ep = min(20, max(5, args.epochs))
+        ab_ckpt = out_dir / "_tmp_nomono_ablation.pt"
         train_causal_world_model(
             model_nomono,
             train_loader,
-            ab_ep,
+            args.epochs,
             args.lr,
             0.0,
             args.amp,
             device,
-            out_dir / "_tmp_nomono_ablation.pt",
+            ab_ckpt,
         )
-        (out_dir / "_tmp_nomono_ablation.pt").unlink(missing_ok=True)
-        ab_ite = evaluate_counterfactual_ite(model_nomono, test_loader, device, monotone_burned=False)
+        if ab_ckpt.exists():
+            model_nomono.load_state_dict(torch.load(ab_ckpt, map_location=device)["model"])
+            ab_ckpt.unlink(missing_ok=True)
+        ab_ite = evaluate_counterfactual_ite(model_nomono, test_loader, device, monotone_burned=True)
         mono_ablation = {
             "no_mono_prior": {
                 "ite_mae_pct": ab_ite["ite_mae_pct"],

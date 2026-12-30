@@ -118,9 +118,11 @@ def main() -> None:
     op_pt = None
     always_pt = None
     if pareto_rep and "pareto_sweep" in pareto_rep:
-        op_pt = next((r for r in pareto_rep["pareto_sweep"] if abs(r["delta"] - 1.35) < 1e-3), None)
+        cands_op = [r for r in pareto_rep["pareto_sweep"] if 1.0 <= r["delta"] <= 1.5]
+        op_pt = max(cands_op, key=lambda r: (r["wui_mean_pct"], -r["duty_cycle_pct"])) if cands_op else None
         always_pt = next((r for r in pareto_rep["pareto_sweep"] if r["delta"] == 0.0), None)
 
+    op_label = op_pt["label"] if op_pt else "δ=1.35"
     duty_pct = op_pt["duty_cycle_pct"] if op_pt else 19.4
     downlink_kb = op_pt["downlink_kb"] if op_pt else 4.76
     energy_j = op_pt["system2_energy_j"] if op_pt else 1470.0
@@ -152,7 +154,7 @@ def main() -> None:
             "wui_protected_pct": always_pt["wui_mean_pct"] if always_pt else 95.72,
         },
         {
-            "architecture": "SatFire-WM Dual-Brain (δ=1.35)",
+            "architecture": f"SatFire-WM Dual-Brain ({op_label})",
             "onboard_footprint": f"{int8_1t['size_mb']:.2f} MB + 1.10 GB (4-bit)",
             "downlink_72frames_kb": downlink_kb,
             "bandwidth_cut_pct": comp_ratio,

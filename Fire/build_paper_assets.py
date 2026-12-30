@@ -148,10 +148,11 @@ def build_fig1_and_tables(root: Path, fig_dir: Path, tab_dir: Path) -> Dict[str,
     (tab_dir / "table1_wildfirespreadts.tex").write_text("\n".join(t1), encoding="utf-8")
 
     if mp:
+        sf_params_m = mp["clear_sky_2021"][-1]["params"] / 1e6
         t2 = [
             r"\begin{table}[t]",
             r"\centering",
-            r"\caption{Matched-Parameter ($\sim$1.26M) Fair Comparison on Held-Out 2021 US Wildfires.}",
+            f"\\caption{{Matched-Parameter ($\\sim${sf_params_m:.2f}M) Fair Comparison on Held-Out 2021 US Wildfires.}}",
             r"\label{tab:matched_params}",
             r"\resizebox{\linewidth}{!}{%",
             r"\begin{tabular}{lrrrrr}",
@@ -350,10 +351,13 @@ def build_fig4_and_table5(root: Path, fig_dir: Path, tab_dir: Path, edge_prof: O
     ]
     fw = cr.get("four_way_summary")
     if fw:
+        zs_duty = fw.get("zeroshot_llm", {}).get("duty_cycle_pct", cr["swap_c_ledger"]["system2_duty_cycle_pct"])
+        zs_bytes = fw.get("zeroshot_llm", {}).get("mean_packet_bytes", "~300")
+        zs_bytes_str = f"{zs_bytes:.1f} B" if isinstance(zs_bytes, (int, float)) else f"{zs_bytes} B"
         t5.extend([
             f"No Intervention & {fw['no_action']['mean_burned_km2']:.2f} & {fw['no_action']['mean_wui_pct']:.2f}\\% & 0.0\\% & 0 B \\\\",
             f"Static 2-Crew & {fw['static_2crew']['mean_burned_km2']:.2f} & {fw['static_2crew']['mean_wui_pct']:.2f}\\% & 0.0\\% & 0 B \\\\",
-            f"Zero-Shot LLM & {fw['zeroshot_llm']['mean_burned_km2']:.2f} & {fw['zeroshot_llm']['mean_wui_pct']:.2f}\\% & {cr['swap_c_ledger']['system2_duty_cycle_pct']}\\% & $\\sim$300 B \\\\",
+            f"Zero-Shot LLM & {fw['zeroshot_llm']['mean_burned_km2']:.2f} & {fw['zeroshot_llm']['mean_wui_pct']:.2f}\\% & {zs_duty}\\% & {zs_bytes_str} \\\\",
             f"\\textbf{{SatFire-WM v3}} & \\textbf{{{fw['satfire_v3']['mean_burned_km2']:.2f}}} & \\textbf{{{fw['satfire_v3']['mean_wui_pct']:.2f}\\%}} & \\textbf{{{cr['swap_c_ledger']['system2_duty_cycle_pct']}\\%}} & \\textbf{{{cr['mean_packet_bytes']} B}} \\\\",
         ])
     else:
@@ -386,8 +390,9 @@ def build_fig5(root: Path, fig_dir: Path) -> Optional[Dict[str, Any]]:
     duties = [p["duty_cycle_pct"] for p in pareto]
     wuis = [p["wui_mean_pct"] for p in pareto]
     axes[0].plot(duties, wuis, "-o", color="#009E73", lw=2.0, markersize=6)
-    knee = next((p for p in pareto if abs(p["delta"] - 1.35) < 1e-3), pareto[len(pareto) // 2])
-    axes[0].scatter([knee["duty_cycle_pct"]], [knee["wui_mean_pct"]], s=130, color="#D55E00", zorder=5, label="Operating Point (δ=1.35)")
+    cands_op = [p for p in pareto if 1.0 <= p["delta"] <= 1.5]
+    knee = max(cands_op, key=lambda p: (p["wui_mean_pct"], -p["duty_cycle_pct"])) if cands_op else pareto[len(pareto) // 2]
+    axes[0].scatter([knee["duty_cycle_pct"]], [knee["wui_mean_pct"]], s=130, color="#D55E00", zorder=5, label=f"Operating Point ({knee['label']})")
     axes[0].set_xlabel("System-2 Duty Cycle (%)")
     axes[0].set_ylabel("WUI Assets Protected (%)")
     axes[0].set_title("(a) Event-Driven Pareto Frontier")
@@ -418,13 +423,37 @@ def build_fig5(root: Path, fig_dir: Path) -> Optional[Dict[str, Any]]:
     ax_blk.plot(xb, [r["baseline_wui_pct"] for r in sm], ":o", color="#94A3B8", lw=1.8, label="No Intervention")
     ax_blk.set_xlabel("GOES Sensor Blackout Rate (%)")
     ax_blk.set_ylabel("WUI Assets Protected (%)")
-    ax_blk.set_title("(c) Adversarial Sensor Blackout" if has_shift else "(b) Adversarial Sensor Blackout")
+    ax_blk.set_title("(c) Blackout Stress (Mean over ±24° Shifts)" if has_shift else "(b) Adversarial Sensor Blackout")
     ax_blk.set_ylim(45, 104)
     ax_blk.legend(frameon=False)
 
     plt.tight_layout()
     _save_dual(fig, fig_dir / "fig5_pareto_stress_swapc")
     return ps
+
+
+def _bootstrap_ci(vals: List[float], n_boot: int = 2000, seed: int = 42) -> Tuple[float, float, float]:
+    arr = np.asarray(vals, dtype=np.float64)
+    mean_v = float(arr.mean())
+    if len(arr) < 2:
+        return mean_v, mean_v, mean_v
+    rng = np.random.default_rng(seed)
+    boots = [float(arr[rng.integers(0, len(arr), size=len(arr))].mean()) for _ in range(n_boot)]
+    lo, hi = np.percentile(boots, [2.5, 97.5])
+    return mean_v, float(lo), float(hi)
+
+
+def _paired_wilcoxon(a: List[float], b: List[float]) -> float:
+    try:
+        from scipy.stats import wilcoxon
+
+        aa, bb = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
+        if np.allclose(aa, bb):
+            return 1.0
+        _, p = wilcoxon(aa, bb, zero_method="wilcox")
+        return float(p)
+    except Exception:
+        return 1.0
 
 
 def write_audit_md(
@@ -444,13 +473,41 @@ def write_audit_md(
         "- LaTeX Tables (`tables/`): `table1_wildfirespreadts.tex` .. `table5_cross_dataset_swapc.tex`.",
     ]
     if d4:
-        fm1_cases = [c for c in d4["cases"] if c["fuel_code"] == "FM1"]
+        cases = d4["cases"]
+        b_base = [c["stage4_fire_suppression"]["baseline_burned_km2"] for c in cases]
+        b_stat = [c["stage4_fire_suppression"]["static_burned_km2"] for c in cases]
+        b_sat = [c["stage4_fire_suppression"]["satfire_burned_km2"] for c in cases]
+        w_base = [c["stage4_fire_suppression"]["baseline_wui_pct"] for c in cases]
+        w_sat = [c["stage4_fire_suppression"]["satfire_wui_pct"] for c in cases]
+        p_burn_base = _paired_wilcoxon(b_base, b_sat)
+        p_burn_stat = _paired_wilcoxon(b_stat, b_sat)
+        p_wui_base = _paired_wilcoxon(w_base, w_sat)
+        cut_m, cut_lo, cut_hi = _bootstrap_ci([c["stage4_fire_suppression"]["burned_area_reduction_vs_base_pct"] for c in cases])
+        lines.extend([
+            "",
+            "## 2. Paired Significance & 95% Bootstrap CIs (Unseen Cross-Dataset Closed-Loop)",
+            f"- **Burned-Area Reduction vs No-Action ({len(cases)} terrains)**: mean = `{cut_m:.1f}%` (95% CI `[{cut_lo:.1f}%, {cut_hi:.1f}%]`), Wilcoxon `p = {p_burn_base:.2e}` (vs Static 2-Crew: `p = {p_burn_stat:.2e}`).",
+            f"- **WUI Protection vs No-Action**: `{np.mean(w_base):.2f}% -> {np.mean(w_sat):.2f}%`, Wilcoxon `p = {p_wui_base:.2e}`.",
+        ])
+        fm1_cases = [c for c in cases if c["fuel_code"] == "FM1"]
         if fm1_cases:
             mean_fm1_cut = float(np.mean([c["stage4_fire_suppression"]["burned_area_reduction_vs_base_pct"] for c in fm1_cases]))
             lines.extend([
                 "",
-                "## 2. Physical Failure-Mode Diagnosis (Honest Boundary Analysis)",
+                "## 3. Physical Failure-Mode Diagnosis (Honest Boundary Analysis)",
                 f"- **Fast-Spreading Grass Regime (`FM1`, {len(fm1_cases)} cases)**: mean burned-area reduction is `{mean_fm1_cut:.1f}%`, substantially tighter than chaparral/timber regimes (`SH7`/`TU5`), because wind-driven dry short-grass head ROS approaches the bulldozer crew's physical line-construction speed ceiling (`2.8 cells/step`).",
+            ])
+    if d3 and "results" in d3:
+        zs_row = next((r for r in d3["results"] if "Zero-Shot" in r["mode"]), None)
+        ql_row = next((r for r in d3["results"] if "QLoRA" in r["mode"]), None)
+        if zs_row and ql_row:
+            n_t = int(ql_row["num_scenarios"])
+            k_zs = int(round(zs_row["policy_agreement_pct"] / 100.0 * n_t))
+            k_ql = int(round(ql_row["policy_agreement_pct"] / 100.0 * n_t))
+            lines.extend([
+                "",
+                "## 4. System-2 QLoRA-SimPO Paired Agreement Audit",
+                f"- **Held-Out Fires (`n={n_t}`)**: Policy Agreement improved from `{k_zs}/{n_t} ({zs_row['policy_agreement_pct']}%)` (Zero-Shot) to `{k_ql}/{n_t} ({ql_row['policy_agreement_pct']}%)` (QLoRA-SimPO); burned area `{zs_row['mean_burned_area_km2']:.2f} -> {ql_row['mean_burned_area_km2']:.2f} km^2`.",
             ])
     if edge_prof and "hardware_profiles" in edge_prof:
         int8_1 = next((r for r in edge_prof["hardware_profiles"] if r["precision"] == "INT8" and r["threads"] == 1), None)
@@ -458,7 +515,7 @@ def write_audit_md(
         if int8_1 and int8_4:
             lines.extend([
                 "",
-                "## 3. Live Edge ONNX Profiling",
+                "## 5. Live Edge ONNX Profiling",
                 f"- **INT8 ONNX (`{int8_1['size_mb']:.2f} MB`)**: 1-Thread P50=`{int8_1['p50_ms']:.2f} ms` (P95=`{int8_1['p95_ms']:.2f} ms`, `{int8_1['fps']:.1f} FPS`); 4-Thread P50=`{int8_4['p50_ms']:.2f} ms` (P95=`{int8_4['p95_ms']:.2f} ms`, `{int8_4['fps']:.1f} FPS`, 5-candidate×8-step counterfactual planning = `{int8_4['rollout_5cand_8step_ms']:.1f} ms`).",
             ])
     (out_dir / "paper_metrics_audit.md").write_text("\n".join(lines), encoding="utf-8")

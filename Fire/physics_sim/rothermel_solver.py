@@ -340,16 +340,41 @@ class BulldozerCrew:
     completed: bool = False
     retreated: bool = False
 
-    def __post_init__(self) -> None:
+    def _build_path(self, waypoints: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
         pts: List[Tuple[int, int]] = []
-        for (r0, c0), (r1, c1) in zip(self.waypoints[:-1], self.waypoints[1:]):
+        for (r0, c0), (r1, c1) in zip(waypoints[:-1], waypoints[1:]):
             n_sub = max(abs(r1 - r0), abs(c1 - c0), 1) * 2
             rs = np.round(np.linspace(r0, r1, n_sub)).astype(int)
             cs = np.round(np.linspace(c0, c1, n_sub)).astype(int)
             for r, c in zip(rs, cs):
                 if not pts or pts[-1] != (int(r), int(c)):
                     pts.append((int(r), int(c)))
-        self._path = pts
+        return pts
+
+    def __post_init__(self) -> None:
+        self._path = self._build_path(self.waypoints)
+        if self._path:
+            self.current_pos = self._path[0]
+
+    def redirect(
+        self,
+        new_waypoints: List[Tuple[int, int]],
+        width_cells: Optional[int] = None,
+        start_step: Optional[int] = None,
+        speed_cells_per_step: Optional[float] = None,
+    ) -> None:
+        """Re-task an existing crew to a new firebreak trajectory without adding fleet budget."""
+        self.waypoints = list(new_waypoints)
+        self._path = self._build_path(self.waypoints)
+        self._cursor = 0
+        self.completed = False
+        self.retreated = False
+        if width_cells is not None:
+            self.width_cells = int(width_cells)
+        if start_step is not None:
+            self.start_step = int(start_step)
+        if speed_cells_per_step is not None:
+            self.speed_cells_per_step = float(speed_cells_per_step)
         if self._path:
             self.current_pos = self._path[0]
 
@@ -456,6 +481,26 @@ class ContinuousWildfirePhysics:
 
     def add_bulldozer_crew(self, crew: BulldozerCrew) -> None:
         self.crews.append(crew)
+
+    def redirect_crew(
+        self,
+        crew_id: str,
+        new_waypoints: List[Tuple[int, int]],
+        width_cells: Optional[int] = None,
+        start_step: Optional[int] = None,
+        speed_cells_per_step: Optional[float] = None,
+    ) -> Optional[BulldozerCrew]:
+        """Redirect an existing bulldozer crew in-place to preserve strict equal-fleet budget."""
+        for crew in self.crews:
+            if crew.crew_id == crew_id:
+                crew.redirect(
+                    new_waypoints,
+                    width_cells=width_cells,
+                    start_step=start_step,
+                    speed_cells_per_step=speed_cells_per_step,
+                )
+                return crew
+        return None
 
     def wind_schedule(self, step: int) -> Tuple[float, float, float]:
         """Return (wind_20ft_mph, unit_dr, unit_dc). Surges to 90 mph Santa Ana after t=45 min."""

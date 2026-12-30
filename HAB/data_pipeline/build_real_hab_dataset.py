@@ -25,7 +25,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import argparse
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -248,12 +248,12 @@ def fetch_open_meteo_daily(cfg: LakeConfig, start_date: str, end_date: str) -> D
     }
 
 
-def _decode_wqsf_bad_mask(wqsf_arr: np.ndarray, var: Any) -> Tuple[np.ndarray, np.ndarray]:
+def _decode_wqsf_bad_mask(wqsf_arr: np.ndarray, var_or_attrs: Any) -> Tuple[np.ndarray, np.ndarray]:
     """Dynamically decode OLCI wqsf bit flags via NetCDF flag_meanings and flag_masks.
 
     Returns (is_land_mask, is_cloud_or_invalid_mask) as boolean arrays.
     """
-    attrs = getattr(var, "attrs", {})
+    attrs = var_or_attrs if isinstance(var_or_attrs, dict) else getattr(var_or_attrs, "attrs", {})
     meanings_raw = attrs.get("flag_meanings", "")
     masks_raw = attrs.get("flag_masks", None)
     if isinstance(meanings_raw, str):
@@ -261,7 +261,10 @@ def _decode_wqsf_bad_mask(wqsf_arr: np.ndarray, var: Any) -> Tuple[np.ndarray, n
     else:
         meanings = list(meanings_raw)
 
-    raw_u = np.nan_to_num(wqsf_arr, nan=0.0).astype(np.uint64)
+    if np.issubdtype(wqsf_arr.dtype, np.integer):
+        raw_u = wqsf_arr.astype(np.uint64, copy=False)
+    else:
+        raw_u = np.nan_to_num(wqsf_arr, nan=0.0).astype(np.uint64)
     is_land = np.zeros(raw_u.shape, dtype=bool)
     is_bad = np.zeros(raw_u.shape, dtype=bool)
 
@@ -359,10 +362,12 @@ def _pick_asset(assets: Dict[str, Any], candidates: List[str]) -> Optional[str]:
     return None
 
 
-def _open_netcdf_first_var(path: Path, preferred: List[str]) -> Tuple[np.ndarray, Any]:
+def _open_netcdf_first_var(
+    path: Path, preferred: List[str], as_uint64: bool = False
+) -> Tuple[np.ndarray, Dict[str, Any]]:
     import xarray as xr
 
-    with xr.open_dataset(path) as ds:
+    with xr.open_dataset(path, mask_and_scale=(not as_uint64)) as ds:
         chosen = None
         for p in preferred:
             if p in ds.data_vars:
@@ -371,8 +376,12 @@ def _open_netcdf_first_var(path: Path, preferred: List[str]) -> Tuple[np.ndarray
         if chosen is None:
             chosen = list(ds.data_vars.keys())[0]
         var = ds[chosen]
-        arr = np.asarray(var.values, dtype=np.float64)
-        return arr, var
+        attrs = dict(var.attrs)
+        if as_uint64:
+            arr = np.asarray(var.values).astype(np.uint64, copy=False)
+        else:
+            arr = np.asarray(var.values, dtype=np.float64)
+        return arr, attrs
 
 
 def _extract_olci_day_item(
@@ -416,7 +425,7 @@ def _extract_olci_day_item(
         r665, _ = _open_netcdf_first_var(p_r08, ["Oa08_reflectance", "oa08_reflectance"])
         r681, _ = _open_netcdf_first_var(p_r10, ["Oa10_reflectance", "oa10_reflectance"])
         r709, _ = _open_netcdf_first_var(p_r11, ["Oa11_reflectance", "oa11_reflectance"])
-        wqsf_arr, wqsf_var = _open_netcdf_first_var(p_wqsf, ["WQSF", "wqsf"])
+        wqsf_arr, wqsf_attrs = _open_netcdf_first_var(p_wqsf, ["WQSF", "wqsf"], as_uint64=True)
 
         with xr.open_dataset(p_geo) as ds_g:
             lat_key = "latitude" if "latitude" in ds_g.data_vars else list(ds_g.data_vars.keys())[0]
@@ -453,7 +462,7 @@ def _extract_olci_day_item(
         else:
             chl_val = np.full_like(ci_cyano, np.nan)
 
-        is_land, is_bad = _decode_wqsf_bad_mask(wqsf_arr, wqsf_var)
+        is_land, is_bad = _decode_wqsf_bad_mask(wqsf_arr, wqsf_attrs)
         invalid_refl = (~np.isfinite(r665)) | (~np.isfinite(r681)) | (~np.isfinite(r709))
         is_bad = is_bad | invalid_refl
 
@@ -511,8 +520,10 @@ def _extract_s2_day_item(
     scl = _read_to_grid(assets[k_scl].href, is_mask=True).astype(np.int32)
 
     # Sentinel-2 SCL: 6=Water, 4/5=Veg/Bare (land), 3/8/9/10/11=Shadow/Cloud/Cirrus/Snow
+    # Note: Sen2Cor routinely classifies dense floating cyanobacteria scums over water as SCL=4 (Vegetation),
+    # so is_land votes seasonal water_mask while SCL=4 is NOT masked as bad (true land is masked later by ~water_mask).
     is_land = np.isin(scl, [4, 5])
-    is_bad = np.isin(scl, [0, 1, 2, 3, 7, 8, 9, 10, 11]) | is_land
+    is_bad = np.isin(scl, [0, 1, 2, 3, 5, 7, 8, 9, 10, 11])
 
     # Hu (2009) FAI: R_nir - [R_red + (R_swir - R_red) * (842 - 665) / (1610 - 665)]
     lam_factor = (842.0 - 665.0) / (1610.0 - 665.0)
@@ -530,6 +541,7 @@ def _ingest_erie_nccos_tiffs(nccos_dir: Path, days: List[str], cfg: LakeConfig) 
     ci_stack = np.full((n_days, GRID_SIZE, GRID_SIZE), np.nan, dtype=np.float32)
     cloud_stack = np.ones((n_days, GRID_SIZE, GRID_SIZE), dtype=np.float32)
     land_votes = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.int32)
+    obs_votes = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.int32)
 
     min_lon, min_lat, max_lon, max_lat = cfg.bbox
     dst_transform = rasterio.transform.from_bounds(min_lon, min_lat, max_lon, max_lat, GRID_SIZE, GRID_SIZE)
@@ -552,7 +564,7 @@ def _ingest_erie_nccos_tiffs(nccos_dir: Path, days: List[str], cfg: LakeConfig) 
                 destination=dst,
                 dst_transform=dst_transform,
                 dst_crs="EPSG:4326",
-                resampling=Resampling.bilinear,
+                resampling=Resampling.nearest,
                 src_nodata=src.nodata,
                 dst_nodata=np.nan,
             )
@@ -560,11 +572,12 @@ def _ingest_erie_nccos_tiffs(nccos_dir: Path, days: List[str], cfg: LakeConfig) 
         is_land = dst == 252
         is_cloud = (dst >= 253) | (~np.isfinite(dst))
         land_votes += is_land.astype(np.int32)
+        obs_votes += (~is_cloud).astype(np.int32)
         ci_val = np.where((~is_land) & (~is_cloud) & (dst <= 249), np.clip(dst / 249.0, 0.0, 1.0), np.nan)
         ci_stack[matched_i] = ci_val.astype(np.float32)
         cloud_stack[matched_i] = (is_land | is_cloud).astype(np.float32)
 
-    water_mask = land_votes < max(1, int(0.3 * max(1, len(tifs))))
+    water_mask = np.where(obs_votes > 0, (land_votes / np.maximum(1, obs_votes)) < 0.45, True)
     return ci_stack, cloud_stack, water_mask
 
 
@@ -585,6 +598,7 @@ def _fetch_lake_satellite_stack(
     chl_stack = np.full((n_days, GRID_SIZE, GRID_SIZE), np.nan, dtype=np.float32)
     cloud_stack = np.ones((n_days, GRID_SIZE, GRID_SIZE), dtype=np.float32)
     land_votes = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.int32)
+    clear_or_land_votes = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.int32)
     valid_scene_count = 0
     discovered_assets: Dict[str, str] = {}
 
@@ -649,6 +663,7 @@ def _fetch_lake_satellite_stack(
             di = day_to_idx[dt_str]
             valid_scene_count += 1
             land_votes += is_land.astype(np.int32)
+            clear_or_land_votes += (is_land | (~is_bad)).astype(np.int32)
             prev_clear = int(np.sum(cloud_stack[di] < 0.5))
             cur_clear = int(np.sum(~is_bad))
             if cur_clear > prev_clear:
@@ -663,7 +678,7 @@ def _fetch_lake_satellite_stack(
         _query_and_fill("sentinel-2-l2a")
 
     if valid_scene_count > 0:
-        water_mask = land_votes < max(1, int(0.45 * valid_scene_count))
+        water_mask = np.where(clear_or_land_votes > 0, (land_votes / np.maximum(1, clear_or_land_votes)) < 0.45, True)
     else:
         water_mask = np.ones((GRID_SIZE, GRID_SIZE), dtype=bool)
     cloud_stack[:, ~water_mask] = 1.0
@@ -725,6 +740,7 @@ def _window_lake_year(
     seq_len: int = 8,
     stride: int = 2,
     min_valid_frames: int = 2,
+    bloom_scale: float = 0.035,
 ) -> Dict[str, np.ndarray]:
     ci = year_npz["ci_cyano"]          # (D, 64, 64)
     afai = year_npz["afai"]
@@ -737,11 +753,9 @@ def _window_lake_year(
     n_days = ci.shape[0]
     wm = static_ctx[0] > 0.5
 
-    # Normalize optical bloom signal robustly into [0, 1]
+    # Normalize optical bloom signal using a fixed cross-year physical scale (prevents year-to-year drift)
     bloom_raw = np.where(np.isfinite(ci), ci, afai)
-    valid_vals = bloom_raw[np.isfinite(bloom_raw) & (cloud < 0.5)]
-    scale = float(np.percentile(valid_vals, 98)) if valid_vals.size > 100 else 0.03
-    scale = max(0.015, scale)
+    scale = max(1e-4, float(bloom_scale))
     bloom_norm = np.clip(np.nan_to_num(bloom_raw, nan=0.0) / scale, 0.0, 1.0).astype(np.float32)
 
     samples_static, samples_intake = [], []
@@ -752,7 +766,8 @@ def _window_lake_year(
 
     for start in range(0, max(0, n_days - seq_len + 1), stride):
         end = start + seq_len
-        cl_w = cloud[start:end]
+        cl_w = cloud[start:end].copy()
+        cl_w[:, ~wm] = 1.0
         clear_frac_per_day = np.array([float(np.mean(cl_w[t][wm] < 0.5)) if np.any(wm) else 0.0 for t in range(seq_len)])
         if int(np.sum(clear_frac_per_day >= 0.15)) < min_valid_frames:
             continue
@@ -767,10 +782,15 @@ def _window_lake_year(
         is_wd = 0
         for t in range(1, seq_len):
             di = start + t
-            if prev_w3[di] > 4.5 and ws[di] <= 3.5:
-                m_prev = float(np.mean(fai_w[t - 1, 0][cl_w[t - 1] < 0.5])) if np.any(cl_w[t - 1] < 0.5) else 0.0
-                m_cur = float(np.mean(fai_w[t, 0][cl_w[t] < 0.5])) if np.any(cl_w[t] < 0.5) else 0.0
-                if m_cur > m_prev + 0.03:
+            if prev_w3[di] > 4.5 and ws[di] <= 3.5 and np.any(cl_w[t] < 0.5):
+                m_cur = float(np.mean(fai_w[t, 0][cl_w[t] < 0.5]))
+                prev_clear_idx = next((tp for tp in range(t - 1, -1, -1) if np.any(cl_w[tp] < 0.5)), None)
+                if prev_clear_idx is not None:
+                    m_prev = float(np.mean(fai_w[prev_clear_idx, 0][cl_w[prev_clear_idx] < 0.5]))
+                    if m_cur > m_prev + 0.03:
+                        is_wd = 1
+                        break
+                elif m_cur > 0.08:
                     is_wd = 1
                     break
 
@@ -856,7 +876,7 @@ def build_real_hab_dataset(
         season_mmdd = ("07-10", "07-23")  # 14-day summer bloom probe
 
     manifest: Dict[str, Any] = {
-        "created_utc": datetime.utcnow().isoformat() + "Z",
+        "created_utc": datetime.now(timezone.utc).isoformat(),
         "source": source,
         "sanity_check_only": sanity_check_only,
         "years": years,
@@ -876,7 +896,8 @@ def build_real_hab_dataset(
         cfg = LAKE_CONFIGS[lake_key]
         print(f"\n=== Processing lake: {cfg.name} (role={cfg.role}) ===")
         year_ci_for_prior: List[np.ndarray] = []
-        water_mask_ref: Optional[np.ndarray] = None
+        wm_votes = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.int32)
+        wm_valid_years = 0
         total_scenes = 0
         clear_ratios: List[float] = []
         disc_assets: Dict[str, str] = {}
@@ -918,16 +939,29 @@ def build_real_hab_dataset(
                     disc_assets = sat["discovered_assets"]
 
             wm_yr = loaded["water_mask"].astype(bool)
-            water_mask_ref = wm_yr if water_mask_ref is None else (water_mask_ref & wm_yr)
             sc = int(loaded["valid_scene_count"][0])
+            if sc > 0:
+                wm_votes += wm_yr.astype(np.int32)
+                wm_valid_years += 1
             total_scenes += sc
-            year_ci_for_prior.append(loaded["ci_cyano"])
+            # Strictly prevent future/test-year leakage in chronic_bloom_prior:
+            # use ONLY training years (<=2022) for train_val_test lakes, and zero prior for OOD lakes.
+            if cfg.role != "ood_test" and yr <= 2022:
+                year_ci_for_prior.append(loaded["ci_cyano"])
             if np.any(wm_yr):
                 cl = loaded["cloud_mask"][:, wm_yr]
                 clear_ratios.append(float(np.mean(cl < 0.5) * 100.0))
 
-        wm_final = water_mask_ref if (water_mask_ref is not None and np.any(water_mask_ref)) else np.ones((GRID_SIZE, GRID_SIZE), dtype=bool)
-        ci_all = np.concatenate(year_ci_for_prior, axis=0)
+        wm_final = (wm_votes >= max(1, (wm_valid_years + 1) // 2)) if wm_valid_years > 0 else np.ones((GRID_SIZE, GRID_SIZE), dtype=bool)
+        if not np.any(wm_final):
+            wm_final = np.ones((GRID_SIZE, GRID_SIZE), dtype=bool)
+        if year_ci_for_prior:
+            ci_all = np.concatenate(year_ci_for_prior, axis=0)
+        elif cfg.role != "ood_test" and loaded_years:
+            first_yr = sorted(loaded_years.keys())[0]
+            ci_all = loaded_years[first_yr]["ci_cyano"]
+        else:
+            ci_all = np.zeros((1, GRID_SIZE, GRID_SIZE), dtype=np.float32)
         static_ctx, intake_val = _build_static_ctx_real(cfg, wm_final, ci_all)
 
         mean_clear = float(np.mean(clear_ratios)) if clear_ratios else 0.0
@@ -942,8 +976,11 @@ def build_real_hab_dataset(
         print(f"  [summary] {cfg.name}: scenes={total_scenes}, mean_clear={mean_clear:.1f}%, assets={disc_assets}")
 
         if not sanity_check_only:
+            fixed_scale = 1.0 if (cfg.name == "erie_west" and erie_nccos_dir) else (0.15 if source == "s2" else 0.035)
             for yr, ydata in loaded_years.items():
-                win = _window_lake_year(cfg, ydata, static_ctx, intake_val, seq_len=seq_len, stride=stride)
+                win = _window_lake_year(
+                    cfg, ydata, static_ctx, intake_val, seq_len=seq_len, stride=stride, bloom_scale=fixed_scale
+                )
                 if win:
                     sp = _split_from_year(cfg, yr)
                     split_buckets[sp].append(win)

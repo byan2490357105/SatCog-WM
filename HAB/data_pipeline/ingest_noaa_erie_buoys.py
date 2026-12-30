@@ -156,7 +156,9 @@ def parse_noaa_erie_csvs(csv_paths: List[Path]) -> Dict[str, Any]:
     probe_chl = np.zeros((n_d, 1, GRID_SIZE, GRID_SIZE), dtype=np.float32)
     probe_mc = np.zeros((n_d, 1, GRID_SIZE, GRID_SIZE), dtype=np.float32)
     probe_mask = np.zeros((n_d, 1, GRID_SIZE, GRID_SIZE), dtype=np.float32)
-    counts = np.zeros((n_d, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+    cnt_phy = np.zeros((n_d, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+    cnt_chl = np.zeros((n_d, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+    cnt_mc = np.zeros((n_d, GRID_SIZE, GRID_SIZE), dtype=np.float32)
 
     # Normalize biological concentrations robustly using 95th percentile (fallback physical caps)
     phy_vals = np.array([r["phycocyanin"] for r in records if np.isfinite(r["phycocyanin"])], dtype=np.float64)
@@ -178,22 +180,26 @@ def parse_noaa_erie_csvs(csv_paths: List[Path]) -> Dict[str, Any]:
         di = d_to_i[r["date"]]
         ri = int(np.argmin(np.abs(lat_vec - r["lat"])))
         ci = int(np.argmin(np.abs(lon_vec - r["lon"])))
-        counts[di, ri, ci] += 1.0
         probe_mask[di, 0, ri, ci] = 1.0
         if np.isfinite(r["phycocyanin"]):
             probe_phy[di, 0, ri, ci] += float(np.clip(r["phycocyanin"] / phy_scale, 0.0, 1.0))
+            cnt_phy[di, ri, ci] += 1.0
         if np.isfinite(r["chlorophyll_a"]):
             probe_chl[di, 0, ri, ci] += float(np.clip(r["chlorophyll_a"] / chl_scale, 0.0, 1.0))
+            cnt_chl[di, ri, ci] += 1.0
         if np.isfinite(r["microcystin"]):
             probe_mc[di, 0, ri, ci] += float(np.clip(r["microcystin"] / mc_scale, 0.0, 1.0))
+            cnt_mc[di, ri, ci] += 1.0
 
-    nz = counts > 0
-    probe_phy[:, 0][nz] /= counts[nz]
-    probe_chl[:, 0][nz] /= counts[nz]
-    probe_mc[:, 0][nz] /= counts[nz]
+    nz_phy = cnt_phy > 0
+    nz_chl = cnt_chl > 0
+    nz_mc = cnt_mc > 0
+    probe_phy[:, 0][nz_phy] /= cnt_phy[nz_phy]
+    probe_chl[:, 0][nz_chl] /= cnt_chl[nz_chl]
+    probe_mc[:, 0][nz_mc] /= cnt_mc[nz_mc]
 
-    # Unified cyano subsurface proxy: prefer phycocyanin, fallback to chlorophyll-a
-    probe_vals = np.where(probe_phy > 0, probe_phy, probe_chl).astype(np.float32)
+    # Unified cyano subsurface proxy: prefer phycocyanin (even if 0.0), fallback to chlorophyll-a
+    probe_vals = np.where(cnt_phy[:, None, :, :] > 0, probe_phy, probe_chl).astype(np.float32)
 
     return {
         "dates": np.array(dates),

@@ -441,7 +441,7 @@ def run_4stage_case(
             constant_wind=(wind_mph, wr, wc),
             enable_spotting=True,
         )
-        if mode in ("static", "satfire"):
+        if mode in ("static", "zeroshot", "satfire"):
             sim.add_bulldozer_crew(BulldozerCrew("Bulldozer_Alpha", lines["alpha_ridge"], width_cells=2, speed_cells_per_step=2.6, start_step=1))
         if mode == "static":
             # Static naive commits 2nd crew close-in upfront without System-1/2 adaptation
@@ -602,17 +602,30 @@ def run_4stage_case(
                     and wakeup_step is not None
                     and not replan_triggered
                     and (wakeup_step + 10) <= s <= (steps - 12)
-                    and (surp > 1.32 or float(m["wui_protected_pct"]) < 99.0)
                 ):
-                    replan_triggered = True
-                    alert_count += 1
-                    if use_onnx:
-                        rp_name, rp_pts, rp_w = wm.plan_replan_line(sim.state == sim.STATE_ACTIVE)
-                    else:
-                        rp_name, rp_pts, rp_w = ("Adaptive_Replan_Arc_100m", lines["candidates"][-1][1], 2)
-                    sim.add_bulldozer_crew(
-                        BulldozerCrew("Bulldozer_Delta_Replan", rp_pts, width_cells=rp_w, speed_cells_per_step=2.9, start_step=s + 1)
+                    wm_wui_loss = (
+                        float((wm.last_burned_prob * terrain.wui_value).sum() * 100.0)
+                        if use_onnx
+                        else float(((wm.wm_phi <= 0.0) * terrain.wui_value).sum() * 100.0)
                     )
+                    if surp > 1.32 or wm_wui_loss > 1.5:
+                        replan_triggered = True
+                        alert_count += 1
+                        if use_onnx:
+                            rp_name, rp_pts, rp_w = wm.plan_replan_line(None)
+                        else:
+                            rp_name, rp_pts, rp_w = ("Adaptive_Replan_Arc_100m", lines["candidates"][-1][1], 2)
+                        c_red = sim.redirect_crew(
+                            "Bulldozer_Charlie_S2",
+                            rp_pts,
+                            width_cells=rp_w,
+                            speed_cells_per_step=2.8,
+                            start_step=s + 1,
+                        )
+                        if c_red is None:
+                            sim.add_bulldozer_crew(
+                                BulldozerCrew("Bulldozer_Charlie_S2", rp_pts, width_cells=rp_w, speed_cells_per_step=2.8, start_step=s + 1)
+                            )
 
         wm_lat = round(float(np.mean(wm.latencies_ms)), 2) if use_onnx and wm.latencies_ms else 0.0
         return {
@@ -637,6 +650,8 @@ def run_4stage_case(
     res_zs = run_sim_variant("zeroshot")
     res_sat = run_sim_variant("satfire")
 
+    pkt_zs = res_zs["packet"] or {}
+    zs_bytes = len(json.dumps(pkt_zs, separators=(",", ":")).encode("utf-8")) if pkt_zs else 0
     pkt = res_sat["packet"] or {}
     pkt_bytes = len(json.dumps(pkt, separators=(",", ":")).encode("utf-8")) if pkt else 0
     raw_frame_bytes = steps * (n * n * 4 + 8 * 8 * 4)
@@ -667,6 +682,8 @@ def run_4stage_case(
             "wakeup_surprise_st": res_sat["wakeup_surprise_st"],
             "scoring_engine": res_sat["scoring_engine"],
             "duty_cycle_pct": res_sat["duty_cycle_pct"],
+            "zeroshot_duty_cycle_pct": res_zs["duty_cycle_pct"],
+            "zeroshot_packet_bytes": zs_bytes,
             "llm_latency_ms": res_sat["llm_latency_ms"],
         },
         "stage3_dispatch_decision": {
@@ -772,6 +789,8 @@ def main() -> None:
     mean_bytes = round(float(np.mean([r["stage3_dispatch_decision"]["packet_bytes"] for r in results])), 1)
     mean_wm_ms = round(float(np.mean([r["stage1_observe"]["wm_latency_ms"] for r in results])), 2)
     mean_duty = round(float(np.mean([r["stage2_activate_left_brain"]["duty_cycle_pct"] for r in results])), 1)
+    mean_duty_zs = round(float(np.mean([r["stage2_activate_left_brain"]["zeroshot_duty_cycle_pct"] for r in results])), 1)
+    mean_bytes_zs = round(float(np.mean([r["stage2_activate_left_brain"]["zeroshot_packet_bytes"] for r in results])), 1)
 
     report = {
         "num_cases": len(results),
@@ -780,7 +799,7 @@ def main() -> None:
         "four_way_summary": {
             "no_action": {"mean_burned_km2": mean_burn_base, "mean_wui_pct": mean_wui_base},
             "static_2crew": {"mean_burned_km2": mean_burn_stat, "mean_wui_pct": mean_wui_stat},
-            "zeroshot_llm": {"mean_burned_km2": mean_burn_zs, "mean_wui_pct": mean_wui_zs},
+            "zeroshot_llm": {"mean_burned_km2": mean_burn_zs, "mean_wui_pct": mean_wui_zs, "duty_cycle_pct": mean_duty_zs, "mean_packet_bytes": mean_bytes_zs},
             "satfire_v3": {"mean_burned_km2": mean_burn_sat, "mean_wui_pct": mean_wui_sat},
         },
         "swap_c_ledger": {
@@ -806,7 +825,7 @@ def main() -> None:
         "| :--- | ---: | ---: | ---: | ---: |\n"
         f"| No Intervention | {mean_burn_base} km² | {mean_wui_base}% | 0.0% | 0 B |\n"
         f"| Static 2-Crew | {mean_burn_stat} km² | {mean_wui_stat}% | 0.0% | 0 B |\n"
-        f"| Zero-Shot LLM | {mean_burn_zs} km² | {mean_wui_zs}% | {mean_duty}% | ~300 B |\n"
+        f"| Zero-Shot LLM | {mean_burn_zs} km² | {mean_wui_zs}% | {mean_duty_zs}% | {mean_bytes_zs} B |\n"
         f"| **SatFire-WM v3 (Ours)** | **{mean_burn_sat} km²** | **{mean_wui_sat}%** | **{mean_duty}%** | **{mean_bytes} B** |\n\n"
         "| Case | Source | Fuel | Wakeup (S_t) | Dispatched Line (<2KB) | Base Burn | SatFire Burn | Cut | WUI (Base→SatFire) |\n"
         "| :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- |\n"
@@ -815,12 +834,14 @@ def main() -> None:
         s2 = r["stage2_activate_left_brain"]
         s3 = r["stage3_dispatch_decision"]
         s4 = r["stage4_fire_suppression"]
+        cut_val = float(s4["burned_area_reduction_vs_base_pct"])
+        cut_str = f"-{cut_val:.1f}%" if cut_val >= 0.0 else f"+{-cut_val:.1f}%"
         md += (
             f"| {r['case_id']} | {r['source']} | {r['fuel_code']} | "
             f"step {s2['wakeup_step']} ({s2['wakeup_surprise_st']}) | "
             f"{s3['recommended_firebreak']} ({s3['packet_bytes']} B) | "
             f"{s4['baseline_burned_km2']} km² | {s4['satfire_burned_km2']} km² | "
-            f"-{s4['burned_area_reduction_vs_base_pct']}% | {s4['baseline_wui_pct']}% → {s4['satfire_wui_pct']}% |\n"
+            f"{cut_str} | {s4['baseline_wui_pct']}% → {s4['satfire_wui_pct']}% |\n"
         )
     (out_dir / "cross_dataset_summary.md").write_text(md, encoding="utf-8")
     plot_cross_dataset(results, out_dir / "cross_dataset_closed_loop.png")
