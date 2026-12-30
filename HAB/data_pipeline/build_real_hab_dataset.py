@@ -672,7 +672,7 @@ def _fetch_lake_satellite_stack(
         return f"{href}{sep}{sas_token.lstrip('?')}"
 
     def _query_and_fill(collection: str) -> None:
-        nonlocal valid_scene_count, discovered_assets
+        nonlocal valid_scene_count, discovered_assets, land_votes, clear_or_land_votes
         search = catalog.search(
             collections=[collection],
             bbox=list(cfg.bbox),
