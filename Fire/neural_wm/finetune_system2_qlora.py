@@ -780,13 +780,16 @@ def train_qlora_system2(
         encoded_examples.append((f_ids, labels, r_ids, r_labels))
 
     def _seq_avg_logp(logits: torch.Tensor, lbl: torch.Tensor) -> torch.Tensor:
-        shift_logits = logits[:, :-1, :].float()
+        shift_logits = logits[:, :-1, :]
         shift_lbl = lbl[:, 1:]
-        mask = shift_lbl != -100
-        safe_lbl = torch.where(mask, shift_lbl, torch.zeros_like(shift_lbl))
-        log_probs = F.log_softmax(shift_logits, dim=-1)
-        tok_lp = torch.gather(log_probs, dim=-1, index=safe_lbl.unsqueeze(-1)).squeeze(-1)
-        return (tok_lp * mask.float()).sum(dim=-1) / torch.clamp(mask.float().sum(dim=-1), min=1.0)
+        vals = []
+        for bi in range(shift_lbl.shape[0]):
+            m = shift_lbl[bi] != -100
+            if m.any():
+                vals.append(-F.cross_entropy(shift_logits[bi, m, :].float(), shift_lbl[bi, m], reduction="mean"))
+            else:
+                vals.append(shift_logits[bi, 0, 0].float() * 0.0)
+        return torch.stack(vals)
 
     bs = max(1, batch_size)
     steps_per_ep = max(1, math.ceil(len(encoded_examples) / bs))
@@ -834,7 +837,7 @@ def train_qlora_system2(
             mask_t = torch.tensor(mask_batch, dtype=torch.long, device=model.device)
             lbl_t = torch.tensor(lbl_batch, dtype=torch.long, device=model.device)
             out = model(input_ids=in_t, attention_mask=mask_t, labels=lbl_t)
-            total_loss = out.loss
+            sft_val = float(out.loss.item())
 
             if pref_weight > 0.0 and ep >= 2 and (b_idx % 2 == 0):
                 max_r_len = max(len(encoded_examples[int(i)][2]) for i in batch_indices)
@@ -848,15 +851,30 @@ def train_qlora_system2(
                 rin_t = torch.tensor(rin_b, dtype=torch.long, device=model.device)
                 rmask_t = torch.tensor(rmask_b, dtype=torch.long, device=model.device)
                 rlbl_t = torch.tensor(rlbl_b, dtype=torch.long, device=model.device)
-                out_rej = model(input_ids=rin_t, attention_mask=rmask_t)
-                lp_chosen = _seq_avg_logp(out.logits, lbl_t)
-                lp_rej = _seq_avg_logp(out_rej.logits, rlbl_t)
-                simpo_loss = -F.logsigmoid(simpo_beta * (lp_chosen - lp_rej) - simpo_gamma).mean()
-                total_loss = total_loss + pref_weight * simpo_loss
 
-            loss = total_loss / float(grad_accum)
-            loss.backward()
-            ep_loss += float(total_loss.item())
+                lp_chosen = _seq_avg_logp(out.logits, lbl_t)
+                with torch.no_grad():
+                    out_rej_ng = model(input_ids=rin_t, attention_mask=rmask_t)
+                    lp_rej_val = _seq_avg_logp(out_rej_ng.logits, rlbl_t).detach()
+                    del out_rej_ng
+
+                z_margin = simpo_beta * (lp_chosen.detach() - lp_rej_val) - simpo_gamma
+                w_coeff = (-simpo_beta / float(len(batch_indices))) * torch.sigmoid(-z_margin)
+                simpo_scalar = float((-F.logsigmoid(z_margin)).mean().item())
+
+                ((out.loss + pref_weight * (w_coeff * lp_chosen).sum()) / float(grad_accum)).backward()
+                del out, lp_chosen
+
+                out_rej = model(input_ids=rin_t, attention_mask=rmask_t)
+                lp_rej = _seq_avg_logp(out_rej.logits, rlbl_t)
+                ((pref_weight * (-w_coeff * lp_rej).sum()) / float(grad_accum)).backward()
+                del out_rej, lp_rej
+                ep_loss += sft_val + pref_weight * simpo_scalar
+            else:
+                (out.loss / float(grad_accum)).backward()
+                del out
+                ep_loss += sft_val
+
             n_batches += 1
             if b_idx % grad_accum == 0 or start + bs >= len(order):
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
