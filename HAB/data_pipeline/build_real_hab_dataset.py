@@ -31,6 +31,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import matplotlib
@@ -155,9 +156,21 @@ def fetch_open_meteo_daily(cfg: LakeConfig, start_date: str, end_date: str) -> D
         "wind_speed_unit": "ms",
         "timezone": "UTC",
     }
-    resp = requests.get(OPEN_METEO_ARCHIVE_URL, params=params, timeout=60)
-    resp.raise_for_status()
-    payload = resp.json()
+    payload = None
+    last_exc: Optional[Exception] = None
+    for attempt in range(3):
+        try:
+            resp = requests.get(OPEN_METEO_ARCHIVE_URL, params=params, timeout=60)
+            resp.raise_for_status()
+            payload = resp.json()
+            break
+        except Exception as exc:
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+    if payload is None:
+        assert last_exc is not None
+        raise last_exc
     hourly = payload["hourly"]
     times = hourly["time"]
     ws_h = np.array([v if v is not None else np.nan for v in hourly["wind_speed_10m"]], dtype=np.float64)
@@ -345,13 +358,38 @@ def _reproject_swath_to_grid(
 
 def _download_file(url: str, dst: Path) -> Path:
     assert requests is not None
-    with requests.get(url, stream=True, timeout=120) as r:
-        r.raise_for_status()
-        with open(dst, "wb") as f:
-            for chunk in r.iter_content(chunk_size=1 << 20):
-                if chunk:
-                    f.write(chunk)
-    return dst
+    last_exc: Optional[Exception] = None
+    for attempt in range(3):
+        try:
+            with requests.get(url, stream=True, timeout=120) as r:
+                r.raise_for_status()
+                with open(dst, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=1 << 20):
+                        if chunk:
+                            f.write(chunk)
+            return dst
+        except Exception as exc:
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+    assert last_exc is not None
+    raise last_exc
+
+
+def _open_xr_dataset(path: Path, mask_and_scale: bool = True) -> Any:
+    import xarray as xr
+
+    last_exc: Optional[Exception] = None
+    for eng in ("h5netcdf", "netcdf4", None):
+        try:
+            kw: Dict[str, Any] = {"mask_and_scale": mask_and_scale}
+            if eng is not None:
+                kw["engine"] = eng
+            return xr.open_dataset(path, **kw)
+        except Exception as exc:
+            last_exc = exc
+    assert last_exc is not None
+    raise last_exc
 
 
 def _pick_asset(assets: Dict[str, Any], candidates: List[str]) -> Optional[str]:
@@ -365,9 +403,7 @@ def _pick_asset(assets: Dict[str, Any], candidates: List[str]) -> Optional[str]:
 def _open_netcdf_first_var(
     path: Path, preferred: List[str], as_uint64: bool = False
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
-    import xarray as xr
-
-    with xr.open_dataset(path, mask_and_scale=(not as_uint64)) as ds:
+    with _open_xr_dataset(path, mask_and_scale=(not as_uint64)) as ds:
         chosen = None
         for p in preferred:
             if p in ds.data_vars:
@@ -427,7 +463,7 @@ def _extract_olci_day_item(
         r709, _ = _open_netcdf_first_var(p_r11, ["Oa11_reflectance", "oa11_reflectance"])
         wqsf_arr, wqsf_attrs = _open_netcdf_first_var(p_wqsf, ["WQSF", "wqsf"], as_uint64=True)
 
-        with xr.open_dataset(p_geo) as ds_g:
+        with _open_xr_dataset(p_geo) as ds_g:
             lat_key = "latitude" if "latitude" in ds_g.data_vars else list(ds_g.data_vars.keys())[0]
             lon_key = "longitude" if "longitude" in ds_g.data_vars else list(ds_g.data_vars.keys())[1]
             src_lat = np.asarray(ds_g[lat_key].values, dtype=np.float64)
@@ -616,11 +652,24 @@ def _fetch_lake_satellite_stack(
             "discovered_assets": {"source": "noaa_nccos_local_geotiff"},
         }
 
-    import planetary_computer
     from pystac_client import Client
 
-    catalog = Client.open(PC_STAC_URL, modifier=planetary_computer.sign_inplace)
+    modifier = None
+    try:
+        import planetary_computer
+
+        modifier = planetary_computer.sign_inplace
+    except Exception as exc:
+        print(f"  [warn] planetary_computer SDK unavailable ({exc}); using direct SAS token fallback.", flush=True)
+
+    catalog = Client.open(PC_STAC_URL, modifier=modifier)
     dt_range = f"{days[0]}/{days[-1]}"
+
+    def _sign_url_with_sas(href: str, sas_token: str) -> str:
+        if not sas_token or "sig=" in href:
+            return href
+        sep = "&" if "?" in href else "?"
+        return f"{href}{sep}{sas_token.lstrip('?')}"
 
     def _query_and_fill(collection: str) -> None:
         nonlocal valid_scene_count, discovered_assets
@@ -631,6 +680,21 @@ def _fetch_lake_satellite_stack(
             max_items=max_items_per_year,
         )
         items = list(search.items())
+        print(f"    [stac] {cfg.name} {collection}: found {len(items)} items", flush=True)
+
+        if modifier is None and items and requests is not None:
+            try:
+                tok_resp = requests.get(
+                    f"https://planetarycomputer.microsoft.com/api/sas/v1/token/{collection}", timeout=30
+                )
+                tok_resp.raise_for_status()
+                sas_tok = str(tok_resp.json().get("token", ""))
+                if sas_tok:
+                    for it in items:
+                        for asset in it.assets.values():
+                            asset.href = _sign_url_with_sas(asset.href, sas_tok)
+            except Exception as exc:
+                print(f"    [warn] Direct SAS token fetch failed for {collection}: {exc}", flush=True)
 
         def _fetch_one(item: Any) -> Tuple[str, Optional[Dict[str, np.ndarray]], Optional[np.ndarray], Optional[np.ndarray], Dict[str, str]]:
             dt_str = item.datetime.strftime("%Y-%m-%d") if item.datetime else ""
@@ -913,7 +977,7 @@ def build_real_hab_dataset(
                 loaded_years[yr] = loaded
             else:
                 days = _date_list(start_d, end_d)
-                print(f"  [fetch] {cfg.name} {start_d}..{end_d} ({len(days)} days, source={source})")
+                print(f"  [fetch] {cfg.name} {start_d}..{end_d} ({len(days)} days, source={source})", flush=True)
                 met = fetch_open_meteo_daily(cfg, start_d, end_d)
                 sat = _fetch_lake_satellite_stack(
                     cfg,
@@ -973,7 +1037,7 @@ def build_real_hab_dataset(
             "water_pixel_frac": round(float(np.mean(wm_final)), 3),
             "discovered_assets": disc_assets,
         }
-        print(f"  [summary] {cfg.name}: scenes={total_scenes}, mean_clear={mean_clear:.1f}%, assets={disc_assets}")
+        print(f"  [summary] {cfg.name}: scenes={total_scenes}, mean_clear={mean_clear:.1f}%, assets={disc_assets}", flush=True)
 
         if not sanity_check_only:
             fixed_scale = 1.0 if (cfg.name == "erie_west" and erie_nccos_dir) else (0.15 if source == "s2" else 0.035)
