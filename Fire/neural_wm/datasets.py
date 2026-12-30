@@ -137,6 +137,7 @@ class WildfireSpreadTSDataset(Dataset):
     CH_SLOPE = 12
     CH_ASPECT = 13
     CH_ELEV = 14
+    CH_LC_TYPE1 = 16
     CH_FCST_WIND_SPD = 18
     CH_FCST_WIND_DIR = 19
     CH_FCST_TEMP = 20
@@ -326,6 +327,16 @@ class WildfireSpreadTSDataset(Dataset):
 
         action_seq = np.zeros((t_use, 2, self.patch_size, self.patch_size), dtype=np.float32)
 
+        lc_arr = np.nan_to_num(crop[0, self.CH_LC_TYPE1], nan=0.0)
+        lc_pos = lc_arr[lc_arr > 0]
+        lc_dom = int(np.median(lc_pos)) if len(lc_pos) > 0 else 10
+        if 1 <= lc_dom <= 5:
+            biome_id = 0  # Forest
+        elif 6 <= lc_dom <= 9:
+            biome_id = 1  # Shrubland / Savanna
+        else:
+            biome_id = 2  # Grassland / Other
+
         return {
             "static_ctx": torch.from_numpy(static_ctx),
             "goes_seq": torch.from_numpy(goes_seq),
@@ -334,6 +345,7 @@ class WildfireSpreadTSDataset(Dataset):
             "wind_seq": torch.from_numpy(wind_seq),
             "active_gt": torch.from_numpy(active_gt),
             "burned_gt": torch.from_numpy(burned_gt),
+            "biome_id": torch.tensor(biome_id, dtype=torch.long),
         }
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
@@ -379,6 +391,7 @@ class WildfireSpreadTSDataset(Dataset):
             "wind_seq": torch.from_numpy(wind_seq),
             "active_gt": torch.from_numpy(active_gt),
             "burned_gt": torch.from_numpy(burned_gt),
+            "biome_id": torch.tensor(1, dtype=torch.long),
         }
 
 

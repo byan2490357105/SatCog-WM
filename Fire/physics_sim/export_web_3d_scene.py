@@ -172,6 +172,9 @@ class OnnxDeployedWorldModel:
         self._calm_kls: List[float] = []
         self.last_active_prob = np.zeros((self.n, self.n), dtype=np.float32)
         self.last_burned_prob = np.zeros((self.n, self.n), dtype=np.float32)
+        self.last_uncertainty_16 = np.zeros((self.n // 4, self.n // 4), dtype=np.float32)
+        self.last_uncertainty_mean = 0.0
+        self.last_retask_roi: Optional[List[int]] = None
 
     def register_crew_mask(self, crew: BulldozerCrew) -> None:
         half = max(0, crew.width_cells - 1)
@@ -248,6 +251,15 @@ class OnnxDeployedWorldModel:
         self.has_prior = True
         self.last_active_prob = act_p
         self.last_burned_prob = burn_p
+        self.last_uncertainty_16 = np.sqrt(np.exp(np.clip(self.lv_p[0], -8.0, 1.0)).mean(axis=0)).astype(np.float32)
+        self.last_uncertainty_mean = float(self.last_uncertainty_16.mean())
+        ur, uc = np.unravel_index(int(np.argmax(self.last_uncertainty_16)), self.last_uncertainty_16.shape)
+        self.last_retask_roi = [
+            max(0, int(ur * 4) - 4),
+            max(0, int(uc * 4) - 4),
+            min(self.n - 1, int(ur * 4) + 7),
+            min(self.n - 1, int(uc * 4) + 7),
+        ]
 
         if first:
             return 1.55, 0.0, raw_kl
@@ -303,6 +315,7 @@ class OnnxDeployedWorldModel:
         candidates: List[Tuple[str, List[Tuple[int, int]], int]] = [
             ("CloseIn_Upper_50m", [(16, 36), (28, 46)], 1),
             ("MidCanyon_Line_100m", [(26, 12), (34, 24), (44, 34)], 2),
+            ("Curved_MidArc_100m", [(22, 14), (29, 24), (37, 32), (46, 38)], 2),
             ("WUI_InnerShield_100m", [(36, 4), (42, 16), (48, 28), (58, 34)], 2),
             ("Coastal_Fallback_100m", [(42, 2), (50, 14), (58, 24)], 2),
         ]
@@ -328,8 +341,11 @@ class OnnxDeployedWorldModel:
                 )
                 bm = self._last_burn_mem_out.copy()
             wui_loss = float((fut_burn * self.terrain.wui_value).sum() * 100.0)
+            unc_16 = np.sqrt(np.exp(np.clip(lv[0], -8.0, 1.0)).mean(axis=0))
+            unc_64 = np.repeat(np.repeat(unc_16, 4, axis=0), 4, axis=1)
+            cvar_unc = float((unc_64 * self.terrain.wui_value).sum() * 100.0)
             len_km = sum(np.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts[:-1], pts[1:])) * (self.dx / 1000.0)
-            score = wui_loss + 0.15 * len_km
+            score = wui_loss + 0.35 * cvar_unc + 0.15 * len_km
             neural_results.append((score, name, pts, width, wui_loss))
 
         losses = [r[4] for r in neural_results]
@@ -357,6 +373,42 @@ class OnnxDeployedWorldModel:
         analyt.est_wr, analyt.est_wc = self.est_wr, self.est_wc
         name, pts, width, pred_loss = analyt.select_reserve_line()
         return name, pts, width, pred_loss, "ONNX_State_Prior_plus_Rothermel_TieBreak"
+
+    def plan_replan_line(self, active_mask: Optional[np.ndarray] = None) -> Tuple[str, List[Tuple[int, int]], int]:
+        """Synthesize an adaptive curved 2nd-stage catch line between current fire front and WUI."""
+        n = self.n
+        w_pts = np.argwhere(self.terrain.wui_mask)
+        if len(w_pts) > 0:
+            wr_ctr, wc_ctr = float(w_pts[:, 0].mean()), float(w_pts[:, 1].mean())
+        else:
+            wr_ctr, wc_ctr = 0.72 * n, 0.28 * n
+
+        src_mask = active_mask if (active_mask is not None and np.any(active_mask)) else (self.last_burned_prob >= 0.35)
+        f_pts = np.argwhere(src_mask)
+        if len(f_pts) > 0:
+            # Bias toward the fire pixels closest to WUI (leading edge)
+            dists = np.hypot(f_pts[:, 0] - wr_ctr, f_pts[:, 1] - wc_ctr)
+            near = f_pts[np.argsort(dists)[: max(1, min(12, len(f_pts)))]]
+            fr, fc = float(near[:, 0].mean()), float(near[:, 1].mean())
+        else:
+            fr, fc = 0.30 * n, 0.65 * n
+
+        vr, vc = wr_ctr - fr, wc_ctr - fc
+        vnorm = max(1e-6, float(np.hypot(vr, vc)))
+        ur, uc = vr / vnorm, vc / vnorm
+        pr, pc = -uc, ur
+        cr, cc = fr + 0.45 * vr, fc + 0.45 * vc
+        half_span = 0.30 * n
+        pts: List[Tuple[int, int]] = []
+        for s in (-1.0, -0.45, 0.0, 0.45, 1.0):
+            bend = -0.05 * n * (s * s)
+            r = int(np.clip(round(cr + s * half_span * pr + bend * ur), 2, n - 3))
+            c = int(np.clip(round(cc + s * half_span * pc + bend * uc), 2, n - 3))
+            if not pts or pts[-1] != (r, c):
+                pts.append((r, c))
+        if len(pts) < 2:
+            pts.append((int(np.clip(pts[0][0] + 2, 2, n - 3)), int(np.clip(pts[0][1] + 2, 2, n - 3))))
+        return "Adaptive_Replan_Arc_100m", pts, 2
 
 
 class ObservationOnlyLevelSetWM:

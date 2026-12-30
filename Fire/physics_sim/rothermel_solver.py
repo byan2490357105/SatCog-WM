@@ -405,6 +405,7 @@ class ContinuousWildfirePhysics:
         ignition_radius_m: Optional[float] = None,
         constant_wind: Optional[Tuple[float, float, float]] = None,
         enable_spotting: bool = True,
+        wind_shift: Optional[Tuple[int, float, float, float]] = None,
     ) -> None:
         self.terrain = terrain
         self.n = terrain.size
@@ -416,6 +417,7 @@ class ContinuousWildfirePhysics:
         self.fuel_model = fuel_model or terrain.fuel_model
         self.constant_wind = constant_wind
         self.enable_spotting = enable_spotting
+        self.wind_shift = wind_shift
 
         self.ambient_k = 295.0
         self.ignition_k = 575.0
@@ -458,22 +460,28 @@ class ContinuousWildfirePhysics:
     def wind_schedule(self, step: int) -> Tuple[float, float, float]:
         """Return (wind_20ft_mph, unit_dr, unit_dc). Surges to 90 mph Santa Ana after t=45 min."""
         if self.constant_wind is not None:
-            mph, dr, dc = self.constant_wind
-            norm = float(np.hypot(dr, dc))
-            if norm < 1e-8:
-                return float(mph), 0.0, 1.0
-            return float(mph), float(dr / norm), float(dc / norm)
-
-        t_min = step * self.dt_min
-        if t_min < 45.0:
-            mph = 35.0
-            dr, dc = 0.64, -0.77
+            mph0, dr0, dc0 = self.constant_wind
         else:
-            ramp = min(1.0, (t_min - 45.0) / 18.0)
-            mph = 35.0 + ramp * 55.0 + 3.5 * np.sin(0.25 * step)
-            dr, dc = 0.71, -0.70
-        norm = float(np.hypot(dr, dc))
-        return float(mph), dr / norm, dc / norm
+            t_min = step * self.dt_min
+            if t_min < 45.0:
+                mph0 = 35.0
+                dr0, dc0 = 0.64, -0.77
+            else:
+                ramp = min(1.0, (t_min - 45.0) / 18.0)
+                mph0 = 35.0 + ramp * 55.0 + 3.5 * np.sin(0.25 * step)
+                dr0, dc0 = 0.71, -0.70
+
+        if self.wind_shift is not None and step >= self.wind_shift[0]:
+            s0, mph1, dr1, dc1 = self.wind_shift
+            alpha = min(1.0, (step - s0 + 1) / 4.0)
+            mph0 = (1.0 - alpha) * float(mph0) + alpha * float(mph1)
+            dr0 = (1.0 - alpha) * float(dr0) + alpha * float(dr1)
+            dc0 = (1.0 - alpha) * float(dc0) + alpha * float(dc1)
+
+        norm = float(np.hypot(dr0, dc0))
+        if norm < 1e-8:
+            return float(mph0), 0.0, 1.0
+        return float(mph0), float(dr0 / norm), float(dc0 / norm)
 
     def _advance_bulldozers(self) -> None:
         for crew in self.crews:

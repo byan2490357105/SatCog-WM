@@ -108,6 +108,7 @@ def rollout_open_loop_train(
     a_seq: torch.Tensor,
     w_seq: torch.Tensor,
     prefix_steps: int = 2,
+    monotone_burned: bool = True,
 ) -> torch.Tensor:
     """Assimilate prefix_steps with GOES, then roll open-loop through transition+probe (differentiable)."""
     s32, s16 = model.encoder.encode_static(ctx)
@@ -127,7 +128,10 @@ def rollout_open_loop_train(
             z = k_g * mu_q + (1.0 - k_g) * prev_mu_p
             prev_burn_prob = torch.sigmoid(burn_logit_mem)
         _, raw_burn_l, _ = model.probe(h, z, ctx, s32, g_prefix[:, t], s_prefix[:, t], prev_burn_prob)
-        burn_logit_mem = raw_burn_l if t == 0 else (burn_logit_mem + torch.nn.functional.softplus(raw_burn_l - burn_logit_mem))
+        if monotone_burned and t > 0:
+            burn_logit_mem = burn_logit_mem + torch.nn.functional.softplus(raw_burn_l - burn_logit_mem)
+        else:
+            burn_logit_mem = raw_burn_l
         h, prev_mu_p, prev_lv_p = model.transition(h, z, s16, a_seq[:, t], w_seq[:, t])
 
     burn_logits = []
@@ -137,7 +141,7 @@ def rollout_open_loop_train(
         _, raw_burn_l, _ = model.probe(
             h, z, ctx, s32, goes_obs=None, smoke_mask=None, prev_burn_prob=torch.sigmoid(burn_logit_mem)
         )
-        burn_l = burn_logit_mem + torch.nn.functional.softplus(raw_burn_l - burn_logit_mem)
+        burn_l = (burn_logit_mem + torch.nn.functional.softplus(raw_burn_l - burn_logit_mem)) if monotone_burned else raw_burn_l
         burn_logit_mem = burn_l
         burn_logits.append(burn_l)
     return torch.stack(burn_logits, dim=1)
@@ -364,6 +368,7 @@ def evaluate_counterfactual_ite(
     model: SatFireJEPAWorldModel,
     test_loader: DataLoader,
     device: torch.device,
+    monotone_burned: bool = True,
 ) -> Dict[str, object]:
     """Evaluate counterfactual Individual Treatment Effect (ITE) accuracy on held-out pairs."""
     model.eval()
@@ -397,8 +402,8 @@ def evaluate_counterfactual_ite(
                 z = k_g * mu_q + (1.0 - k_g) * prev_mu_p
             h, prev_mu_p, prev_lv_p = model.transition(h, z, s16, a0[:, t], w0[:, t])
 
-        r0 = model.imagine_rollout(h, z, ctx, a0[:, 2:], w0[:, 2:], deterministic=True)
-        r1 = model.imagine_rollout(h, z, ctx, a1[:, 2:], w1[:, 2:], deterministic=True)
+        r0 = model.imagine_rollout(h, z, ctx, a0[:, 2:], w0[:, 2:], deterministic=True, monotone_burned=monotone_burned)
+        r1 = model.imagine_rollout(h, z, ctx, a1[:, 2:], w1[:, 2:], deterministic=True, monotone_burned=monotone_burned)
         p_loss0 = (r0["burned_probs"][:, -1, 0] * wui_norm).sum(dim=(-2, -1)) * 100.0
         p_loss1 = (r1["burned_probs"][:, -1, 0] * wui_norm).sum(dim=(-2, -1)) * 100.0
         t_loss0 = (burn0[:, -1, 0] * wui_norm).sum(dim=(-2, -1)) * 100.0
@@ -425,6 +430,75 @@ def evaluate_counterfactual_ite(
         "monotonicity_violation_pct": round(viol_pct, 2),
         "pred_ite_list": [round(x, 3) for x in pred_ites],
         "true_ite_list": [round(x, 3) for x in true_ites],
+    }
+
+
+@torch.no_grad()
+def evaluate_placebo_causality(
+    model: SatFireJEPAWorldModel,
+    test_loader: DataLoader,
+    device: torch.device,
+) -> Dict[str, float]:
+    """Causal Placebo Test: irrelevant upwind firebreak should yield ITE ~ 0% vs tactical downwind line."""
+    model.eval()
+    tactical_ites: List[float] = []
+    placebo_ites: List[float] = []
+
+    for batch in test_loader:
+        ctx = batch["static_ctx"].to(device)
+        wui = batch["wui_value"].to(device)
+        wui_norm = wui / (wui.sum(dim=(-2, -1), keepdim=True) + 1e-8)
+        g0, s0, a0, w0 = batch["goes_ctrl"].to(device), batch["smoke_ctrl"].to(device), batch["action_ctrl"].to(device), batch["wind_ctrl"].to(device)
+        a1, w1 = batch["action_trt"].to(device), batch["wind_trt"].to(device)
+        burn0 = batch["burned_ctrl"].to(device)
+
+        s32, s16 = model.encoder.encode_static(ctx)
+        b_sz, t_len, _, hh, ww = a0.shape[0], g0.shape[1], 1, ctx.shape[-2], ctx.shape[-1]
+        h = model.init_hidden(b_sz, device, spatial_size=ww // 4)
+        z = torch.zeros(b_sz, model.latent_ch, hh // 4, ww // 4, device=device)
+        prev_mu_p = None
+        for t in range(min(2, t_len - 1)):
+            mu_q, _ = model.encoder.encode_obs(h, s16, g0[:, t], s0[:, t])
+            obs_vis = 1.0 - torch.nn.functional.interpolate(s0[:, t], size=mu_q.shape[-2:], mode="nearest")
+            if t == 0 or prev_mu_p is None:
+                z = mu_q
+            else:
+                k_g = torch.sigmoid(model.kalman_gate(torch.cat([obs_vis, h], dim=1))) * obs_vis
+                z = k_g * mu_q + (1.0 - k_g) * prev_mu_p
+            h, prev_mu_p, _ = model.transition(h, z, s16, a0[:, t], w0[:, t])
+
+        # Build placebo firebreak in corner farthest from burned/WUI regions
+        a_placebo = a0.clone()
+        for bi in range(b_sz):
+            b_final = burn0[bi, -1, 0]
+            w_map = wui[bi]
+            corners = [(2, 2), (2, ww - 16), (hh - 6, 2), (hh - 6, ww - 16)]
+            best_c = min(
+                corners,
+                key=lambda rc: float(b_final[rc[0]:rc[0]+4, rc[1]:rc[1]+14].sum() + 50.0 * w_map[rc[0]:rc[0]+4, rc[1]:rc[1]+14].sum()),
+            )
+            a_placebo[bi, 2:, 0, best_c[0]:best_c[0]+4, best_c[1]:best_c[1]+14] = 1.0
+            a_placebo[bi, 2:, 1, best_c[0]:best_c[0]+4, best_c[1]:best_c[1]+14] = 0.5
+
+        r_ctrl = model.imagine_rollout(h, z, ctx, a0[:, 2:], w0[:, 2:], deterministic=True)
+        r_plac = model.imagine_rollout(h, z, ctx, a_placebo[:, 2:], w0[:, 2:], deterministic=True)
+        r_tact = model.imagine_rollout(h, z, ctx, a1[:, 2:], w1[:, 2:], deterministic=True)
+
+        l_ctrl = (r_ctrl["burned_probs"][:, -1, 0] * wui_norm).sum(dim=(-2, -1)) * 100.0
+        l_plac = (r_plac["burned_probs"][:, -1, 0] * wui_norm).sum(dim=(-2, -1)) * 100.0
+        l_tact = (r_tact["burned_probs"][:, -1, 0] * wui_norm).sum(dim=(-2, -1)) * 100.0
+
+        tactical_ites.extend((l_ctrl - l_tact).cpu().tolist())
+        placebo_ites.extend((l_ctrl - l_plac).cpu().tolist())
+
+    tact_mean = float(np.mean(tactical_ites)) if tactical_ites else 0.0
+    plac_mean = float(np.mean(placebo_ites)) if placebo_ites else 0.0
+    plac_abs = float(np.mean(np.abs(placebo_ites))) if placebo_ites else 0.0
+    return {
+        "tactical_ite_mean_pct": round(tact_mean, 3),
+        "placebo_ite_mean_pct": round(plac_mean, 3),
+        "placebo_abs_mean_pct": round(plac_abs, 3),
+        "causal_specificity_ratio": round(tact_mean / max(0.25, plac_abs), 2),
     }
 
 
@@ -560,6 +634,7 @@ def main() -> None:
     p.add_argument("--amp", action="store_true")
     p.add_argument("--resume", action="store_true", help="Resume from rolling epoch checkpoint if interrupted")
     p.add_argument("--save-every", type=int, default=5, help="Save rolling resume checkpoint every N epochs")
+    p.add_argument("--run-ablation", action="store_true", help="Run No-Monotonicity physical prior ablation")
     p.add_argument("--out-dir", type=str, default="./outputs_neural_closed_loop")
     args = p.parse_args()
 
@@ -622,8 +697,47 @@ def main() -> None:
     )
     model.load_state_dict(torch.load(ckpt_out, map_location=device)["model"])
 
-    ite_metrics = evaluate_counterfactual_ite(model, test_loader, device)
+    ite_metrics = evaluate_counterfactual_ite(model, test_loader, device, monotone_burned=True)
     print("Counterfactual ITE Evaluation:", {k: v for k, v in ite_metrics.items() if "list" not in k})
+
+    placebo_metrics = evaluate_placebo_causality(model, test_loader, device)
+    print("Causal Placebo Verification:", placebo_metrics)
+
+    mono_ablation: Dict[str, object] = {}
+    if args.run_ablation:
+        model_nomono = SatFireJEPAWorldModel(static_ch=5, latent_ch=64, hidden_ch=96).to(device)
+        if args.init_ckpt and Path(args.init_ckpt).exists():
+            ck_ab = torch.load(args.init_ckpt, map_location=device)
+            model_nomono.load_state_dict(ck_ab["model"] if "model" in ck_ab else ck_ab, strict=False)
+        ab_ep = min(20, max(5, args.epochs))
+        train_causal_world_model(
+            model_nomono,
+            train_loader,
+            ab_ep,
+            args.lr,
+            0.0,
+            args.amp,
+            device,
+            out_dir / "_tmp_nomono_ablation.pt",
+        )
+        (out_dir / "_tmp_nomono_ablation.pt").unlink(missing_ok=True)
+        ab_ite = evaluate_counterfactual_ite(model_nomono, test_loader, device, monotone_burned=False)
+        mono_ablation = {
+            "no_mono_prior": {
+                "ite_mae_pct": ab_ite["ite_mae_pct"],
+                "ite_pearson_r": ab_ite["ite_pearson_r"],
+                "monotonicity_violation_pct": ab_ite["monotonicity_violation_pct"],
+            },
+            "full_physics_v3": {
+                "ite_mae_pct": ite_metrics["ite_mae_pct"],
+                "ite_pearson_r": ite_metrics["ite_pearson_r"],
+                "monotonicity_violation_pct": ite_metrics["monotonicity_violation_pct"],
+            },
+        }
+        print("Monotonicity Prior Ablation:", mono_ablation)
+        del model_nomono
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     terrain = build_palisades_sh7_terrain(size=64)
     seeds = [int(s.strip()) for s in args.eval_seeds.split(",") if s.strip()]
@@ -652,11 +766,44 @@ def main() -> None:
     report = {
         "multi_domain": bool(args.multi_domain),
         "ite_evaluation": ite_metrics,
+        "placebo_causality": placebo_metrics,
+        "monotonicity_ablation": mono_ablation,
         "closed_loop_summary": summary,
         "onnx_export": onnx_info,
         "runs": closed_runs,
     }
     (out_dir / "neural_closed_loop_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    md_lines = [
+        "# Multi-Domain Causal World Model & Placebo / Monotonicity Verification",
+        "",
+        f"- Multi-Domain: `{bool(args.multi_domain)}` | ITE Pearson r: `{ite_metrics['ite_pearson_r']}` | "
+        f"ITE MAE: `{ite_metrics['ite_mae_pct']}%` | Monotonicity Violation: `{ite_metrics['monotonicity_violation_pct']}%`",
+        f"- Causal Placebo Test: Tactical Downwind ITE = `{placebo_metrics['tactical_ite_mean_pct']}%` vs "
+        f"Upwind Placebo ITE = `{placebo_metrics['placebo_ite_mean_pct']}%` "
+        f"(Specificity Ratio = `{placebo_metrics['causal_specificity_ratio']}x`)",
+        "",
+        "| Strategy | WUI Protected (%) | Burned Area (km²) | Alerts | Duty Cycle |",
+        "| :--- | ---: | ---: | ---: | ---: |",
+    ]
+    for k in ("baseline", "static_plan", "neural_closed_loop"):
+        s_row = summary[k]
+        md_lines.append(
+            f"| {k} | {s_row['wui_mean']}±{s_row['wui_std']}% | {s_row['burned_mean_km2']} km² | "
+            f"{s_row['alert_count_mean']} | {s_row['duty_cycle_mean_pct']}% |"
+        )
+    if mono_ablation:
+        nm = mono_ablation["no_mono_prior"]
+        fp = mono_ablation["full_physics_v3"]
+        md_lines.extend([
+            "",
+            "## Monotonicity Physical Prior Ablation",
+            "| Variant | ITE MAE ↓ | ITE Pearson r ↑ | Monotonicity Violation ↓ |",
+            "| :--- | ---: | ---: | ---: |",
+            f"| No Monotonicity Prior | {nm['ite_mae_pct']}% | {nm['ite_pearson_r']} | {nm['monotonicity_violation_pct']}% |",
+            f"| **SatFire-WM v3 (Full Physics)** | **{fp['ite_mae_pct']}%** | **{fp['ite_pearson_r']}** | **{fp['monotonicity_violation_pct']}%** |",
+        ])
+    (out_dir / "neural_closed_loop_summary.md").write_text("\n".join(md_lines), encoding="utf-8")
 
     # 2-panel summary plot
     fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.4), dpi=200)

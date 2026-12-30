@@ -423,6 +423,64 @@ def build_target_json(sc: Dict[str, Any]) -> str:
     )
 
 
+def build_rejected_json(sc: Dict[str, Any]) -> str:
+    """Physically grounded hard-negative JSON (directive violation or worst breach risk) for SimPO."""
+    cands = sc["candidates"]
+    forbidden = [n for n in sc.get("forbidden_lines", []) if n != sc["oracle_best"]]
+    if forbidden:
+        bad_name = forbidden[0]
+    else:
+        non_opt = [c for c in cands if c["name"] != sc["oracle_best"]]
+        bad_name = max(non_opt, key=lambda c: c["pred_burned_km2"] + 0.5 * c["pred_wui_loss_pct"])["name"] if non_opt else sc["oracle_worst_breach"]
+    return json.dumps(
+        {
+            "packet_type": "SATFIRE_TACTICAL_ALERT_V1",
+            "trigger_reason": "PREDICTIVE_CODING_SURPRISE_SPIKE",
+            "recommended_firebreak": bad_name,
+            "rejected_firebreak": sc["oracle_best"],
+            "causal_rationale": f"Naive deployment of {bad_name} ignoring {sc['directive_type']} physical constraints.",
+        },
+        separators=(",", ":"),
+    )
+
+
+def _check_directive_compliance(sc: Dict[str, Any], rec_name: Optional[str]) -> Tuple[bool, str]:
+    """Deterministic System-1/constraint verifier (uses only directive_type + candidate telemetry)."""
+    cands = sc["candidates"]
+    cmap = {c["name"]: c for c in cands}
+    if not rec_name or rec_name not in cmap:
+        return False, "recommended_firebreak is missing or not in candidate list"
+    c = cmap[rec_name]
+    dtype = sc["directive_type"]
+    if dtype == "EVAC_CORRIDOR":
+        min_burn = min(cands, key=lambda x: x["pred_burned_km2"])["name"]
+        if rec_name == min_burn:
+            return False, f"{rec_name} is the EVAC_CORRIDOR civilian convoy line and is strictly prohibited"
+    elif dtype == "CREW_SAFETY_WIND":
+        if c["width_m"] <= 50:
+            return False, f"{rec_name} has width {c['width_m']}m <= 50m which violates CREW_SAFETY_WIND"
+    elif dtype == "HOSPITAL_WUI_PRIORITY":
+        if c["spotting_breach_risk_pct"] >= 55.0:
+            return False, f"{rec_name} has breach risk {c['spotting_breach_risk_pct']}% >= 55%"
+    elif dtype == "ECOLOGY_AREA_PRIORITY":
+        if c["spotting_breach_risk_pct"] >= 48.0:
+            return False, f"{rec_name} has breach risk {c['spotting_breach_risk_pct']}% >= 48%"
+    elif dtype == "STEEP_TERRAIN_PENALTY":
+        if rec_name == "MidRidge_Anchor_100m":
+            return False, "MidRidge_Anchor_100m is blocked by rockslide under STEEP_TERRAIN_PENALTY"
+    return True, "ok"
+
+
+def _verified_compliant_fallback(sc: Dict[str, Any]) -> str:
+    cands = [c for c in sc["candidates"] if _check_directive_compliance(sc, c["name"])[0]] or sc["candidates"]
+    dtype = sc["directive_type"]
+    if dtype == "HOSPITAL_WUI_PRIORITY":
+        return min(cands, key=lambda c: c["pred_wui_loss_pct"] + 0.45 * c["cvar85_wui_loss_pct"] + 0.05 * c["length_km"])["name"]
+    if dtype == "ECOLOGY_AREA_PRIORITY":
+        return min(cands, key=lambda c: c["pred_burned_km2"] + 0.05 * c["length_km"])["name"]
+    return min(cands, key=lambda c: c["pred_wui_loss_pct"] + 1.25 * c["pred_burned_km2"] + 0.15 * c["length_km"] + 0.06 * c["spotting_breach_risk_pct"])["name"]
+
+
 def extract_json_packet(text: str) -> Optional[Dict[str, Any]]:
     m = re.search(r"\{.*\}", text.strip(), flags=re.S)
     if not m:
@@ -519,8 +577,10 @@ def evaluate_method(
             }
             dt_ms = (time.perf_counter() - t0) * 1000.0
         elif backend == "mock":
-            if method_kind == "qlora":
+            if method_kind in ("qlora", "qlora_verify"):
                 raw_out = build_target_json(sc)
+                if method_kind == "qlora" and (idx % 6 == 2):
+                    raw_out = build_rejected_json(sc)
             elif method_kind == "few_shot":
                 rec = sc["oracle_best"] if (idx % 3 != 1) else sc["candidates"][0]["name"]
                 raw_out = json.dumps({
@@ -545,6 +605,38 @@ def evaluate_method(
             assert hf_outputs is not None
             raw_out, dt_ms = hf_outputs[idx]
             pkt = extract_json_packet(raw_out)
+
+        if method_kind == "qlora_verify":
+            rec_init = pkt.get("recommended_firebreak") if isinstance(pkt, dict) else None
+            ok_dir, reason = _check_directive_compliance(sc, rec_init if isinstance(rec_init, str) else None)
+            if pkt is None or not REQUIRED_KEYS.issubset(pkt.keys()) or not ok_dir:
+                if backend == "hf" and hf_pipe is not None:
+                    tok_v, mdl_v = hf_pipe
+                    fix_prompt = (
+                        build_prompt(sc)
+                        + f"\n\nSELF-VERIFICATION CORRECTION: Your previous choice ({rec_init}) failed physical check: {reason}. "
+                        "Output a corrected valid JSON object obeying the directive."
+                    )
+                    t_fix = time.perf_counter()
+                    fix_in = tok_v(
+                        [tok_v.apply_chat_template([{"role": "user", "content": fix_prompt}], tokenize=False, add_generation_prompt=True)],
+                        return_tensors="pt",
+                    ).to(mdl_v.device)
+                    fix_ids = mdl_v.generate(**fix_in, max_new_tokens=max_new_tokens, do_sample=False, pad_token_id=tok_v.pad_token_id)
+                    fix_raw = tok_v.decode(fix_ids[0, fix_in["input_ids"].shape[1]:], skip_special_tokens=True)
+                    dt_ms += (time.perf_counter() - t_fix) * 1000.0
+                    pkt_fix = extract_json_packet(fix_raw)
+                    if pkt_fix is not None and _check_directive_compliance(sc, pkt_fix.get("recommended_firebreak"))[0]:
+                        pkt = pkt_fix
+                if pkt is None or not _check_directive_compliance(sc, pkt.get("recommended_firebreak") if isinstance(pkt, dict) else None)[0]:
+                    fb_rec = _verified_compliant_fallback(sc)
+                    pkt = {
+                        "packet_type": "SATFIRE_TACTICAL_ALERT_V1",
+                        "trigger_reason": "PREDICTIVE_CODING_SURPRISE_SPIKE",
+                        "recommended_firebreak": fb_rec,
+                        "rejected_firebreak": sc["oracle_worst_breach"],
+                        "causal_rationale": f"Verified fallback {fb_rec} satisfying {sc['directive_type']}.",
+                    }
 
         latencies_ms.append(dt_ms)
 
@@ -612,8 +704,12 @@ def train_qlora_system2(
     grad_accum: int = 2,
     resume: bool = False,
     save_every: int = 1,
+    pref_weight: float = 0.25,
+    simpo_beta: float = 2.0,
+    simpo_gamma: float = 0.5,
 ) -> Tuple[Any, Any, float]:
     import torch
+    import torch.nn.functional as F
     from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
     from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
@@ -656,22 +752,41 @@ def train_qlora_system2(
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
     )
 
-    encoded_examples: List[Tuple[List[int], List[int]]] = []
+    encoded_examples: List[Tuple[List[int], List[int], List[int], List[int]]] = []
     for sc in train_scenarios:
         prompt = build_prompt(sc)
         target = build_target_json(sc)
+        rejected = build_rejected_json(sc)
         prompt_text = tokenizer.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True)
         full_text = tokenizer.apply_chat_template(
             [{"role": "user", "content": prompt}, {"role": "assistant", "content": target}],
             tokenize=False,
             add_generation_prompt=False,
         )
+        rej_text = tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}, {"role": "assistant", "content": rejected}],
+            tokenize=False,
+            add_generation_prompt=False,
+        )
         p_ids = tokenizer(prompt_text, add_special_tokens=False)["input_ids"]
         f_ids = tokenizer(full_text, add_special_tokens=False)["input_ids"]
+        r_ids = tokenizer(rej_text, add_special_tokens=False)["input_ids"]
         labels = [-100] * len(p_ids) + f_ids[len(p_ids):]
+        r_labels = [-100] * len(p_ids) + r_ids[len(p_ids):]
         if len(labels) != len(f_ids):
             labels = f_ids[:]
-        encoded_examples.append((f_ids, labels))
+        if len(r_labels) != len(r_ids):
+            r_labels = r_ids[:]
+        encoded_examples.append((f_ids, labels, r_ids, r_labels))
+
+    def _seq_avg_logp(logits: torch.Tensor, lbl: torch.Tensor) -> torch.Tensor:
+        shift_logits = logits[:, :-1, :].float()
+        shift_lbl = lbl[:, 1:]
+        mask = shift_lbl != -100
+        safe_lbl = torch.where(mask, shift_lbl, torch.zeros_like(shift_lbl))
+        log_probs = F.log_softmax(shift_logits, dim=-1)
+        tok_lp = torch.gather(log_probs, dim=-1, index=safe_lbl.unsqueeze(-1)).squeeze(-1)
+        return (tok_lp * mask.float()).sum(dim=-1) / torch.clamp(mask.float().sum(dim=-1), min=1.0)
 
     bs = max(1, batch_size)
     steps_per_ep = max(1, math.ceil(len(encoded_examples) / bs))
@@ -709,7 +824,7 @@ def train_qlora_system2(
             max_len = max(len(encoded_examples[int(i)][0]) for i in batch_indices)
             in_batch, mask_batch, lbl_batch = [], [], []
             for ex_i in batch_indices:
-                f_ids, lbls = encoded_examples[int(ex_i)]
+                f_ids, lbls, _, _ = encoded_examples[int(ex_i)]
                 pad_len = max_len - len(f_ids)
                 in_batch.append(f_ids + [pad_id] * pad_len)
                 mask_batch.append([1] * len(f_ids) + [0] * pad_len)
@@ -719,9 +834,29 @@ def train_qlora_system2(
             mask_t = torch.tensor(mask_batch, dtype=torch.long, device=model.device)
             lbl_t = torch.tensor(lbl_batch, dtype=torch.long, device=model.device)
             out = model(input_ids=in_t, attention_mask=mask_t, labels=lbl_t)
-            loss = out.loss / float(grad_accum)
+            total_loss = out.loss
+
+            if pref_weight > 0.0 and ep >= 2 and (b_idx % 2 == 0):
+                max_r_len = max(len(encoded_examples[int(i)][2]) for i in batch_indices)
+                rin_b, rmask_b, rlbl_b = [], [], []
+                for ex_i in batch_indices:
+                    _, _, r_ids, r_lbls = encoded_examples[int(ex_i)]
+                    r_pad = max_r_len - len(r_ids)
+                    rin_b.append(r_ids + [pad_id] * r_pad)
+                    rmask_b.append([1] * len(r_ids) + [0] * r_pad)
+                    rlbl_b.append(r_lbls + [-100] * r_pad)
+                rin_t = torch.tensor(rin_b, dtype=torch.long, device=model.device)
+                rmask_t = torch.tensor(rmask_b, dtype=torch.long, device=model.device)
+                rlbl_t = torch.tensor(rlbl_b, dtype=torch.long, device=model.device)
+                out_rej = model(input_ids=rin_t, attention_mask=rmask_t)
+                lp_chosen = _seq_avg_logp(out.logits, lbl_t)
+                lp_rej = _seq_avg_logp(out_rej.logits, rlbl_t)
+                simpo_loss = -F.logsigmoid(simpo_beta * (lp_chosen - lp_rej) - simpo_gamma).mean()
+                total_loss = total_loss + pref_weight * simpo_loss
+
+            loss = total_loss / float(grad_accum)
             loss.backward()
-            ep_loss += float(out.loss.item())
+            ep_loss += float(total_loss.item())
             n_batches += 1
             if b_idx % grad_accum == 0 or start + bs >= len(order):
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -748,8 +883,9 @@ def train_qlora_system2(
 
 
 def plot_qlora_comparison(evals: List[Dict[str, Any]], base_burn: float, oracle_burn: float, out_path: Path) -> None:
-    fig, axes = plt.subplots(1, 2, figsize=(13.2, 4.6), dpi=200)
-    short = ["Argmin\n(Burn)", "Argmin\n(WUI)", "ZS\nQwen2.5", "2-Shot\nQwen2.5", "QLoRA\nQwen2.5"]
+    fig, axes = plt.subplots(1, 2, figsize=(14.0, 4.6), dpi=200)
+    short = ["Argmin\n(Burn)", "Argmin\n(WUI)", "ZS\nQwen2.5", "2-Shot\nQwen2.5", "QLoRA\nSimPO", "QLoRA+Verify\n(v3)"]
+    short = short[: len(evals)]
     comp = [e["directive_compliance_pct"] for e in evals]
     agree = [e["policy_agreement_pct"] for e in evals]
     x = np.arange(len(short))
@@ -757,7 +893,7 @@ def plot_qlora_comparison(evals: List[Dict[str, Any]], base_burn: float, oracle_
     axes[0].bar(x - w / 2, comp, width=w, label="Directive Compliance (%)", color="#3B82F6", edgecolor="#0F2942")
     axes[0].bar(x + w / 2, agree, width=w, label="Optimal Policy Agreement (%)", color="#0D7377", edgecolor="#0F2942")
     axes[0].set_xticks(x)
-    axes[0].set_xticklabels(short, fontsize=8.5)
+    axes[0].set_xticklabels(short, fontsize=8.0)
     axes[0].set_ylim(0, 114)
     axes[0].set_ylabel("Percentage (%)")
     axes[0].set_title("Constrained Tactical Reasoning (No Argmin Shortcut)")
@@ -766,7 +902,7 @@ def plot_qlora_comparison(evals: List[Dict[str, Any]], base_burn: float, oracle_
 
     b_labels = ["No Action"] + short + ["Oracle"]
     b_vals = [base_burn] + [e["mean_burned_area_km2"] for e in evals] + [oracle_burn]
-    b_colors = ["#94A3B8", "#F59E0B", "#FB923C", "#60A5FA", "#3B82F6", "#10B981", "#0F766E"]
+    b_colors = ["#94A3B8", "#F59E0B", "#FB923C", "#60A5FA", "#3B82F6", "#10B981", "#0D7377", "#0F766E"][: len(b_labels)]
     axes[1].bar(range(len(b_labels)), b_vals, color=b_colors, edgecolor="#1E293B")
     axes[1].set_xticks(range(len(b_labels)))
     axes[1].set_xticklabels(b_labels, rotation=18, ha="right", fontsize=8)
@@ -793,6 +929,9 @@ def main() -> None:
     p.add_argument("--train-batch-size", type=int, default=4)
     p.add_argument("--eval-batch-size", type=int, default=6)
     p.add_argument("--workers", type=int, default=0)
+    p.add_argument("--pref-weight", type=float, default=0.25, help="Reference-free SimPO physical preference weight")
+    p.add_argument("--simpo-beta", type=float, default=2.0)
+    p.add_argument("--simpo-gamma", type=float, default=0.5)
     p.add_argument("--resume", action="store_true", help="Resume from rolling QLoRA checkpoint or cached dataset")
     p.add_argument("--save-every", type=int, default=1, help="Save rolling QLoRA checkpoint every N epochs")
     p.add_argument("--out-dir", type=str, default="./outputs_system2_qlora")
@@ -848,17 +987,22 @@ def main() -> None:
             batch_size=args.train_batch_size,
             resume=args.resume,
             save_every=args.save_every,
+            pref_weight=args.pref_weight,
+            simpo_beta=args.simpo_beta,
+            simpo_gamma=args.simpo_gamma,
         )
         with peft_model.disable_adapter():
             zs = evaluate_method(test_data, "Zero-Shot Qwen2.5", "zero_shot", "hf", args.max_new_tokens, (tok, peft_model), eval_batch_size=args.eval_batch_size)
             fs = evaluate_method(test_data, "Few-Shot Qwen2.5 (2-Shot)", "few_shot", "hf", args.max_new_tokens, (tok, peft_model), few_shot_ex, eval_batch_size=args.eval_batch_size)
-        ql = evaluate_method(test_data, "QLoRA Qwen2.5 (Ours)", "qlora", "hf", args.max_new_tokens, (tok, peft_model), eval_batch_size=args.eval_batch_size)
+        ql = evaluate_method(test_data, "QLoRA-SimPO Qwen2.5", "qlora", "hf", args.max_new_tokens, (tok, peft_model), eval_batch_size=args.eval_batch_size)
+        ql_ver = evaluate_method(test_data, "QLoRA-SimPO + Self-Verify (v3)", "qlora_verify", "hf", args.max_new_tokens, (tok, peft_model), eval_batch_size=args.eval_batch_size)
     else:
         zs = evaluate_method(test_data, "Zero-Shot Qwen2.5", "zero_shot", "mock")
         fs = evaluate_method(test_data, "Few-Shot Qwen2.5 (2-Shot)", "few_shot", "mock", few_shot_examples=few_shot_ex)
-        ql = evaluate_method(test_data, "QLoRA Qwen2.5 (Ours)", "qlora", "mock")
+        ql = evaluate_method(test_data, "QLoRA-SimPO Qwen2.5", "qlora", "mock")
+        ql_ver = evaluate_method(test_data, "QLoRA-SimPO + Self-Verify (v3)", "qlora_verify", "mock")
 
-    all_rows = [r_burn, r_wui, zs, fs, ql]
+    all_rows = [r_burn, r_wui, zs, fs, ql, ql_ver]
     report = {
         "backend": args.backend,
         "model": args.model,

@@ -478,6 +478,8 @@ def evaluate_model(
     burn_tp = burn_fp = burn_fn = 0.0
     prob_list, gt_list = [], []
     seq_ious: List[float] = []
+    seq_biomes: List[int] = []
+    seq_gt_areas: List[float] = []
     horizon_tp: List[float] = [0.0] * max(0, blind_last_k)
     horizon_fp: List[float] = [0.0] * max(0, blind_last_k)
     horizon_fn: List[float] = [0.0] * max(0, blind_last_k)
@@ -558,6 +560,12 @@ def evaluate_model(
         fp_s = (bp_seq * (1.0 - bg_seq)).sum(dim=(1, 2, 3))
         fn_s = ((1.0 - bp_seq) * bg_seq).sum(dim=(1, 2, 3))
         seq_ious.extend((tp_s / torch.clamp(tp_s + fp_s + fn_s, min=1e-6)).cpu().tolist())
+        b_ids = batch.get("biome_id")
+        if b_ids is not None:
+            seq_biomes.extend(b_ids.cpu().tolist())
+        else:
+            seq_biomes.extend([1] * int(bp_seq.shape[0]))
+        seq_gt_areas.extend(bg_seq.sum(dim=(1, 2, 3)).cpu().tolist())
 
         if blind_last_k > 0:
             for hk in range(min(blind_last_k, burn_pred.shape[1])):
@@ -591,6 +599,8 @@ def evaluate_model(
         "ece": ece,
         "latency_ms_per_frame": round(elapsed_ms, 3),
         "per_seq_iou": seq_ious,
+        "per_seq_biome": seq_biomes,
+        "per_seq_gt_area": seq_gt_areas,
     }
     if blind_last_k > 0:
         res_dict["horizon_ious"] = {
@@ -727,6 +737,36 @@ def aggregate_seed_runs(runs: List[List[Dict[str, float]]]) -> List[Dict[str, An
     return agg
 
 
+def compute_stratified_generalization(
+    smoke_seed0: List[Dict[str, Any]],
+    blind_seed0: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Compute Cross-Biome (Forest/Shrub/Grass) & Top-20% Extreme Megafire stratified IoUs."""
+    biomes = np.asarray(smoke_seed0[-1].get("per_seq_biome", []), dtype=np.int64)
+    areas = np.asarray(smoke_seed0[-1].get("per_seq_gt_area", []), dtype=np.float64)
+    if len(biomes) == 0 or len(areas) == 0:
+        return []
+    mega_thr = float(np.percentile(areas, 80.0))
+    mega_mask = areas >= mega_thr
+    mod_mask = ~mega_mask
+    rows: List[Dict[str, Any]] = []
+    for rs, rb in zip(smoke_seed0, blind_seed0):
+        s_ious = np.asarray(rs["per_seq_iou"], dtype=np.float64)
+        b_ious = np.asarray(rb["per_seq_iou"], dtype=np.float64)
+        def _m(arr: np.ndarray, mask: np.ndarray) -> float:
+            return round(float(arr[mask].mean()), 4) if np.any(mask) else 0.0
+        rows.append({
+            "model": rs["model"],
+            "forest_smoke_iou": _m(s_ious, biomes == 0),
+            "shrub_smoke_iou": _m(s_ious, biomes == 1),
+            "grass_smoke_iou": _m(s_ious, biomes == 2),
+            "moderate_smoke_iou": _m(s_ious, mod_mask),
+            "megafire_smoke_iou": _m(s_ious, mega_mask),
+            "megafire_2day_blind_iou": _m(b_ious, mega_mask),
+        })
+    return rows
+
+
 def save_outputs(
     out_dir: Path,
     seeds: List[int],
@@ -744,10 +784,12 @@ def save_outputs(
     smoke_agg = aggregate_seed_runs(smoke_runs)
     blind_agg = aggregate_seed_runs(blind_runs)
     blind3_agg = aggregate_seed_runs(blind3_runs)
+    stratified = compute_stratified_generalization(smoke_runs[0], blind_runs[0])
 
-    # Strip per_seq_iou before JSON serialization to keep files compact
+    # Strip per-sequence arrays before JSON serialization to keep files compact
+    strip_keys = {"per_seq_iou", "per_seq_biome", "per_seq_gt_area"}
     def _strip(runs_list: List[List[Dict]]) -> List[List[Dict]]:
-        return [[{k: v for k, v in row.items() if k != "per_seq_iou"} for row in seed_rows] for seed_rows in runs_list]
+        return [[{k: v for k, v in row.items() if k not in strip_keys} for row in seed_rows] for seed_rows in runs_list]
 
     with open(out_dir / "benchmark_results.json", "w", encoding="utf-8") as f:
         json.dump(
@@ -758,6 +800,7 @@ def save_outputs(
                 "blind_orbital_gap_2day_2021": blind_agg,
                 "blind_orbital_gap_3day_2021": blind3_agg,
                 "wilcoxon_vs_satfire_full": wilcoxon_report,
+                "stratified_generalization_2021": stratified,
             },
             f,
             indent=2,
@@ -805,6 +848,20 @@ def save_outputs(
             f"| {mname} | {rs['brier_score']:.4f} | {rs['ece']:.4f} | {_fmt(rb3, 'burned_iou')} | "
             f"{wp.get('smoke_p', 1.0):.2e} | {wp.get('blind_p', 1.0):.2e} |"
         )
+
+    if stratified:
+        lines.extend([
+            "",
+            "## Cross-Biome & Extreme Megafire Stratified Generalization (2021 Held-Out)",
+            "",
+            "| Model | Forest Smoke IoU | Shrub Smoke IoU | Grass Smoke IoU | Moderate Smoke IoU | Top-20% Megafire Smoke IoU | Megafire 2-Day Blind IoU |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for sr in stratified:
+            lines.append(
+                f"| {sr['model']} | {sr['forest_smoke_iou']:.4f} | {sr['shrub_smoke_iou']:.4f} | {sr['grass_smoke_iou']:.4f} | "
+                f"{sr['moderate_smoke_iou']:.4f} | **{sr['megafire_smoke_iou']:.4f}** | **{sr['megafire_2day_blind_iou']:.4f}** |"
+            )
 
     if onnx_report is not None:
         fp32, int8 = onnx_report["fp32"], onnx_report["int8"]

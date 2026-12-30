@@ -110,7 +110,12 @@ class SpottingAwareCounterfactualTransition(nn.Module):
             nn.SiLU(inplace=True),
             nn.Linear(32, 32),
         )
-        # Pathway 1: Local surface spread gated by max/avg/width-aware firebreak gate.
+        # Pathway 1: Differentiable Physics-Informed Advection Warp + Surface-Barrier Gating.
+        self.vel_head = nn.Sequential(ConvBlock(64 + 32, 32), nn.Conv2d(32, 2, kernel_size=1))
+        xs = torch.linspace(-1.0, 1.0, 16)
+        ys = torch.linspace(-1.0, 1.0, 16)
+        gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+        self.register_buffer("_grid_16", torch.stack([gx, gy], dim=-1).unsqueeze(0), persistent=False)
         self.barrier_gate_conv = nn.Conv2d(3, 1, kernel_size=1)
         self.surface_conv = ConvBlock(latent_ch + 64 + 16, hidden_ch)
         # Pathway 2: Multi-dilation wind-driven spotting jump-over pathway (conditioned on fuel & barrier width).
@@ -138,9 +143,6 @@ class SpottingAwareCounterfactualTransition(nn.Module):
         w_max = F.max_pool2d(action_eff[:, 1:2], kernel_size=4, stride=4)
         barrier_gate = torch.sigmoid(self.barrier_gate_conv(torch.cat([a_max, a_avg, w_max], dim=1))) * a_max
 
-        surf_in = torch.cat([z_prev, static_feat, a_feat], dim=1)
-        surf_drive = self.surface_conv(surf_in) * (1.0 - barrier_gate)
-
         if wind_vec.shape[-1] < self.wind_dim:
             pad_vals = torch.tensor([0.65, 0.25, 0.0, 0.70], device=wind_vec.device, dtype=wind_vec.dtype)
             need = self.wind_dim - wind_vec.shape[-1]
@@ -152,6 +154,20 @@ class SpottingAwareCounterfactualTransition(nn.Module):
             wind_in = wind_vec
 
         w_emb = self.wind_mlp(wind_in).view(b, 32, 1, 1).expand(-1, -1, hh, ww)
+        vel = 0.22 * torch.tanh(self.vel_head(torch.cat([static_feat, w_emb], dim=1))) * (1.0 - barrier_gate)
+        if hh == 16 and ww == 16:
+            base_grid = self._grid_16.to(dtype=z_prev.dtype)
+        else:
+            xs = torch.linspace(-1.0, 1.0, ww, device=z_prev.device, dtype=z_prev.dtype)
+            ys = torch.linspace(-1.0, 1.0, hh, device=z_prev.device, dtype=z_prev.dtype)
+            gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+            base_grid = torch.stack([gx, gy], dim=-1).unsqueeze(0)
+        sample_grid = base_grid - vel.permute(0, 2, 3, 1)
+        z_adv = F.grid_sample(z_prev, sample_grid, mode="bilinear", padding_mode="border", align_corners=True)
+        z_eff = 0.5 * z_prev + 0.5 * z_adv
+
+        surf_in = torch.cat([z_eff, static_feat, a_feat], dim=1)
+        surf_drive = self.surface_conv(surf_in) * (1.0 - barrier_gate)
         spot_drive = self.spot_conv(torch.cat([z_prev, w_emb, static_feat, a_feat], dim=1))
         drive = surf_drive + 0.5 * spot_drive
 
@@ -274,6 +290,12 @@ class SatFireJEPAWorldModel(nn.Module):
             weighted = (kl * obs_vis).sum(dim=(1, 2, 3)) / (vis_sum * kl.shape[1] + 1e-6)
             return torch.where(vis_sum > 1e-3, weighted, torch.zeros_like(weighted))
         return kl.mean(dim=(1, 2, 3))
+
+    @staticmethod
+    def compute_uncertainty_map(logvar: torch.Tensor, size: Tuple[int, int] = (64, 64)) -> torch.Tensor:
+        """Upsample 16x16 latent epistemic std map to tactical spatial resolution."""
+        std_16 = torch.exp(0.5 * logvar).mean(dim=1, keepdim=True)
+        return F.interpolate(std_16, size=size, mode="bilinear", align_corners=False)
 
     def init_hidden(self, batch_size: int, device: torch.device, spatial_size: int = 16) -> torch.Tensor:
         return torch.zeros(batch_size, self.hidden_ch, spatial_size, spatial_size, device=device)
