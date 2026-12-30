@@ -31,6 +31,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -356,12 +357,81 @@ def _reproject_swath_to_grid(
     return out_vals, out_land, out_bad
 
 
-def _download_file(url: str, dst: Path) -> Path:
+_HTTP_LOCAL = threading.local()
+
+
+def _get_http_session() -> Any:
     assert requests is not None
+    sess = getattr(_HTTP_LOCAL, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        _HTTP_LOCAL.session = sess
+    return sess
+
+
+def _strip_query(url: str) -> str:
+    return url.split("?", 1)[0]
+
+
+def _sign_url_with_sas(href: str, sas_token: str) -> str:
+    if not sas_token:
+        return href
+    base = _strip_query(href) if "sig=" in href else href
+    sep = "&" if "?" in base else "?"
+    return f"{base}{sep}{sas_token.lstrip('?')}"
+
+
+class _SasTokenManager:
+    """Thread-safe Planetary Computer SAS token cache with automatic pre-expiry refresh."""
+
+    def __init__(self, ttl_sec: float = 1200.0) -> None:
+        self.ttl_sec = ttl_sec
+        self._lock = threading.Lock()
+        self._cache: Dict[str, Tuple[str, float]] = {}
+
+    def get_token(self, collection: str, force_refresh: bool = False) -> str:
+        if requests is None or not collection:
+            return ""
+        now = time.monotonic()
+        with self._lock:
+            entry = self._cache.get(collection)
+            if not force_refresh and entry is not None and (now - entry[1]) < self.ttl_sec:
+                return entry[0]
+            try:
+                sess = _get_http_session()
+                resp = sess.get(
+                    f"https://planetarycomputer.microsoft.com/api/sas/v1/token/{collection}", timeout=30
+                )
+                resp.raise_for_status()
+                tok = str(resp.json().get("token", ""))
+                if tok:
+                    self._cache[collection] = (tok, time.monotonic())
+                return tok
+            except Exception:
+                return entry[0] if entry is not None else ""
+
+    def sign(self, href: str, collection: Optional[str]) -> str:
+        if not collection:
+            return href
+        tok = self.get_token(collection, force_refresh=False)
+        return _sign_url_with_sas(href, tok)
+
+
+def _download_file(
+    url: str,
+    dst: Path,
+    sas_mgr: Optional[_SasTokenManager] = None,
+    collection: Optional[str] = None,
+) -> Path:
+    assert requests is not None
+    sess = _get_http_session()
     last_exc: Optional[Exception] = None
     for attempt in range(3):
+        signed_url = sas_mgr.sign(url, collection) if (sas_mgr is not None and collection) else url
         try:
-            with requests.get(url, stream=True, timeout=120) as r:
+            with sess.get(signed_url, stream=True, timeout=120) as r:
+                if r.status_code in (401, 403) and sas_mgr is not None and collection:
+                    sas_mgr.get_token(collection, force_refresh=True)
                 r.raise_for_status()
                 with open(dst, "wb") as f:
                     for chunk in r.iter_content(chunk_size=1 << 20):
@@ -424,16 +494,20 @@ def _extract_olci_day_item(
     item: Any,
     dst_lat: np.ndarray,
     dst_lon: np.ndarray,
+    sas_mgr: Optional[_SasTokenManager] = None,
+    collection: str = "sentinel-3-olci-wfr-l2-netcdf",
+    include_extra_bands: bool = False,
 ) -> Tuple[Optional[Dict[str, np.ndarray]], Optional[np.ndarray], Optional[np.ndarray], Dict[str, str]]:
     """Download minimal OLCI L2 assets into temp dir, compute CI_cyano/AFAI/chl_nn, and delete temp dir."""
     assets = item.assets
     k_r08 = _pick_asset(assets, ["oa08-reflectance", "Oa08_reflectance"])
     k_r10 = _pick_asset(assets, ["oa10-reflectance", "Oa10_reflectance"])
     k_r11 = _pick_asset(assets, ["oa11-reflectance", "Oa11_reflectance"])
-    k_r17 = _pick_asset(assets, ["oa17-reflectance", "Oa17_reflectance"])
-    k_chl = _pick_asset(assets, ["chl-nn", "chl_nn"])
+    k_r17 = _pick_asset(assets, ["oa17-reflectance", "Oa17_reflectance"]) if include_extra_bands else None
+    k_chl = _pick_asset(assets, ["chl-nn", "chl_nn"]) if include_extra_bands else None
     k_wqsf = _pick_asset(assets, ["wqsf"])
-    k_geo = _pick_asset(assets, ["geo-coordinates", "geo_coordinates", "tie-geo-coordinates", "tie_geo_coordinates"])
+    # Prefer ~150 KB tie-geo-coordinates over ~60 MB full geo-coordinates for 10x faster downloads
+    k_geo = _pick_asset(assets, ["tie-geo-coordinates", "tie_geo_coordinates", "geo-coordinates", "geo_coordinates"])
     discovered = {
         "oa08": str(k_r08),
         "oa10": str(k_r10),
@@ -446,28 +520,46 @@ def _extract_olci_day_item(
     if not all([k_r08, k_r10, k_r11, k_wqsf, k_geo]):
         return None, None, None, discovered
 
-    import xarray as xr
-
     tmp_dir = Path(tempfile.mkdtemp(prefix="sathab_olci_"))
     try:
-        p_r08 = _download_file(assets[k_r08].href, tmp_dir / "r08.nc")
-        p_r10 = _download_file(assets[k_r10].href, tmp_dir / "r10.nc")
-        p_r11 = _download_file(assets[k_r11].href, tmp_dir / "r11.nc")
-        p_wqsf = _download_file(assets[k_wqsf].href, tmp_dir / "wqsf.nc")
-        p_geo = _download_file(assets[k_geo].href, tmp_dir / "geo.nc")
-        p_r17 = _download_file(assets[k_r17].href, tmp_dir / "r17.nc") if k_r17 else None
-        p_chl = _download_file(assets[k_chl].href, tmp_dir / "chl.nc") if k_chl else None
+        # Download tiny geo file FIRST so non-overlapping swaths exit before downloading reflectance bands
+        p_geo = _download_file(assets[k_geo].href, tmp_dir / "geo.nc", sas_mgr=sas_mgr, collection=collection)
+        with _open_xr_dataset(p_geo) as ds_g:
+            if "latitude" in ds_g:
+                lat_key = "latitude"
+            elif ds_g.data_vars:
+                lat_key = list(ds_g.data_vars.keys())[0]
+            else:
+                lat_key = list(ds_g.coords.keys())[0]
+            if "longitude" in ds_g:
+                lon_key = "longitude"
+            elif len(ds_g.data_vars) > 1:
+                lon_key = list(ds_g.data_vars.keys())[1]
+            else:
+                lon_key = list(ds_g.coords.keys())[1]
+            src_lat = np.asarray(ds_g[lat_key].values, dtype=np.float64)
+            src_lon = np.asarray(ds_g[lon_key].values, dtype=np.float64)
+
+        lat_min, lat_max = float(dst_lat.min()) - 0.25, float(dst_lat.max()) + 0.25
+        lon_min, lon_max = float(dst_lon.min()) - 0.25, float(dst_lon.max()) + 0.25
+        if not np.any(
+            np.isfinite(src_lat) & np.isfinite(src_lon)
+            & (src_lat >= lat_min) & (src_lat <= lat_max)
+            & (src_lon >= lon_min) & (src_lon <= lon_max)
+        ):
+            return None, None, None, discovered
+
+        p_r08 = _download_file(assets[k_r08].href, tmp_dir / "r08.nc", sas_mgr=sas_mgr, collection=collection)
+        p_r10 = _download_file(assets[k_r10].href, tmp_dir / "r10.nc", sas_mgr=sas_mgr, collection=collection)
+        p_r11 = _download_file(assets[k_r11].href, tmp_dir / "r11.nc", sas_mgr=sas_mgr, collection=collection)
+        p_wqsf = _download_file(assets[k_wqsf].href, tmp_dir / "wqsf.nc", sas_mgr=sas_mgr, collection=collection)
+        p_r17 = _download_file(assets[k_r17].href, tmp_dir / "r17.nc", sas_mgr=sas_mgr, collection=collection) if k_r17 else None
+        p_chl = _download_file(assets[k_chl].href, tmp_dir / "chl.nc", sas_mgr=sas_mgr, collection=collection) if k_chl else None
 
         r665, _ = _open_netcdf_first_var(p_r08, ["Oa08_reflectance", "oa08_reflectance"])
         r681, _ = _open_netcdf_first_var(p_r10, ["Oa10_reflectance", "oa10_reflectance"])
         r709, _ = _open_netcdf_first_var(p_r11, ["Oa11_reflectance", "oa11_reflectance"])
         wqsf_arr, wqsf_attrs = _open_netcdf_first_var(p_wqsf, ["WQSF", "wqsf"], as_uint64=True)
-
-        with _open_xr_dataset(p_geo) as ds_g:
-            lat_key = "latitude" if "latitude" in ds_g.data_vars else list(ds_g.data_vars.keys())[0]
-            lon_key = "longitude" if "longitude" in ds_g.data_vars else list(ds_g.data_vars.keys())[1]
-            src_lat = np.asarray(ds_g[lat_key].values, dtype=np.float64)
-            src_lon = np.asarray(ds_g[lon_key].values, dtype=np.float64)
 
         # Upsample tie-point lat/lon if only tie-geo-coordinates asset was present
         if src_lat.shape != r665.shape:
@@ -521,6 +613,8 @@ def _extract_s2_day_item(
     cfg: LakeConfig,
     dst_lat: np.ndarray,
     dst_lon: np.ndarray,
+    sas_mgr: Optional[_SasTokenManager] = None,
+    collection: str = "sentinel-2-l2a",
 ) -> Tuple[Optional[Dict[str, np.ndarray]], Optional[np.ndarray], Optional[np.ndarray]]:
     """Compute exact Hu (2009) FAI from Sentinel-2 L2A COGs (B04, B08, B11) + SCL cloud/water mask."""
     import rasterio
@@ -539,8 +633,9 @@ def _extract_s2_day_item(
     dst_transform = rasterio.transform.from_bounds(min_lon, min_lat, max_lon, max_lat, w, h)
 
     def _read_to_grid(href: str, is_mask: bool = False) -> np.ndarray:
+        signed_href = sas_mgr.sign(href, collection) if sas_mgr is not None else href
         dst = np.zeros((h, w), dtype=np.float32)
-        with rasterio.open(href) as src:
+        with rasterio.open(signed_href) as src:
             reproject(
                 source=rasterio.band(src, 1),
                 destination=dst,
@@ -617,13 +712,45 @@ def _ingest_erie_nccos_tiffs(nccos_dir: Path, days: List[str], cfg: LakeConfig) 
     return ci_stack, cloud_stack, water_mask
 
 
+def _bbox_overlap_frac(item_bbox: Any, target_bbox: Tuple[float, float, float, float]) -> float:
+    if not item_bbox or len(item_bbox) < 4:
+        return 1.0
+    ix0, iy0, ix1, iy1 = float(item_bbox[0]), float(item_bbox[1]), float(item_bbox[2]), float(item_bbox[3])
+    tx0, ty0, tx1, ty1 = target_bbox
+    ox = max(0.0, min(ix1, tx1) - max(ix0, tx0))
+    oy = max(0.0, min(iy1, ty1) - max(iy0, ty0))
+    area = max(1e-8, (tx1 - tx0) * (ty1 - ty0))
+    return min(1.0, (ox * oy) / area)
+
+
+def _dedup_daily_items(
+    items: List[Any], day_to_idx: Dict[str, int], target_bbox: Tuple[float, float, float, float]
+) -> List[Any]:
+    by_day: Dict[str, List[Tuple[float, float, Any]]] = {}
+    for it in items:
+        dt_str = it.datetime.strftime("%Y-%m-%d") if it.datetime else ""
+        if dt_str not in day_to_idx:
+            continue
+        ov = _bbox_overlap_frac(getattr(it, "bbox", None), target_bbox)
+        cc = float((getattr(it, "properties", None) or {}).get("eo:cloud_cover", 50.0) or 50.0)
+        by_day.setdefault(dt_str, []).append((ov, -cc, it))
+
+    selected: List[Any] = []
+    for dt_str in sorted(by_day.keys()):
+        cands = sorted(by_day[dt_str], key=lambda x: (x[0], x[1]), reverse=True)
+        keep_n = 1 if cands[0][0] >= 0.85 else min(2, len(cands))
+        selected.extend(c[2] for c in cands[:keep_n])
+    return selected
+
+
 def _fetch_lake_satellite_stack(
     cfg: LakeConfig,
     days: List[str],
     source: str,
     max_items_per_year: int = 450,
     erie_nccos_dir: Optional[str] = None,
-    workers: int = 4,
+    workers: int = 10,
+    include_extra_bands: bool = False,
 ) -> Dict[str, Any]:
     n_days = len(days)
     day_to_idx = {d: i for i, d in enumerate(days)}
@@ -654,22 +781,10 @@ def _fetch_lake_satellite_stack(
 
     from pystac_client import Client
 
-    modifier = None
-    try:
-        import planetary_computer
-
-        modifier = planetary_computer.sign_inplace
-    except Exception as exc:
-        print(f"  [warn] planetary_computer SDK unavailable ({exc}); using direct SAS token fallback.", flush=True)
-
-    catalog = Client.open(PC_STAC_URL, modifier=modifier)
+    # Do NOT pre-sign 250+ STAC items at t=0 (Azure SAS expires after 45 min); sign per-download with 20-min auto-refresh.
+    catalog = Client.open(PC_STAC_URL)
+    sas_mgr = _SasTokenManager(ttl_sec=1200.0)
     dt_range = f"{days[0]}/{days[-1]}"
-
-    def _sign_url_with_sas(href: str, sas_token: str) -> str:
-        if not sas_token or "sig=" in href:
-            return href
-        sep = "&" if "?" in href else "?"
-        return f"{href}{sep}{sas_token.lstrip('?')}"
 
     def _query_and_fill(collection: str) -> None:
         nonlocal valid_scene_count, discovered_assets, land_votes, clear_or_land_votes
@@ -679,22 +794,12 @@ def _fetch_lake_satellite_stack(
             datetime=dt_range,
             max_items=max_items_per_year,
         )
-        items = list(search.items())
-        print(f"    [stac] {cfg.name} {collection}: found {len(items)} items", flush=True)
-
-        if modifier is None and items and requests is not None:
-            try:
-                tok_resp = requests.get(
-                    f"https://planetarycomputer.microsoft.com/api/sas/v1/token/{collection}", timeout=30
-                )
-                tok_resp.raise_for_status()
-                sas_tok = str(tok_resp.json().get("token", ""))
-                if sas_tok:
-                    for it in items:
-                        for asset in it.assets.values():
-                            asset.href = _sign_url_with_sas(asset.href, sas_tok)
-            except Exception as exc:
-                print(f"    [warn] Direct SAS token fetch failed for {collection}: {exc}", flush=True)
+        raw_items = list(search.items())
+        items = _dedup_daily_items(raw_items, day_to_idx, cfg.bbox)
+        print(
+            f"    [stac] {cfg.name} {collection}: found {len(raw_items)} items -> kept {len(items)} after per-day dedup",
+            flush=True,
+        )
 
         def _fetch_one(item: Any) -> Tuple[str, Optional[Dict[str, np.ndarray]], Optional[np.ndarray], Optional[np.ndarray], Dict[str, str]]:
             dt_str = item.datetime.strftime("%Y-%m-%d") if item.datetime else ""
@@ -702,18 +807,26 @@ def _fetch_lake_satellite_stack(
                 return "", None, None, None, {}
             try:
                 if collection == "sentinel-3-olci-wfr-l2-netcdf":
-                    gvals, is_land, is_bad, disc = _extract_olci_day_item(item, dst_lat, dst_lon)
+                    gvals, is_land, is_bad, disc = _extract_olci_day_item(
+                        item, dst_lat, dst_lon, sas_mgr=sas_mgr, collection=collection, include_extra_bands=include_extra_bands
+                    )
                     return dt_str, gvals, is_land, is_bad, disc
-                gvals, is_land, is_bad = _extract_s2_day_item(item, cfg, dst_lat, dst_lon)
+                gvals, is_land, is_bad = _extract_s2_day_item(
+                    item, cfg, dst_lat, dst_lon, sas_mgr=sas_mgr, collection=collection
+                )
                 return dt_str, gvals, is_land, is_bad, {}
             except Exception as exc:  # keep long multi-year jobs resilient to single bad granule
-                print(f"    [warn] {cfg.name} {dt_str} ({item.id}): {exc}")
+                print(f"    [warn] {cfg.name} {dt_str} ({item.id}): {exc}", flush=True)
                 return dt_str, None, None, None, {}
 
         if workers > 1 and len(items) > 1:
+            extracted = []
             with ThreadPoolExecutor(max_workers=workers) as ex:
                 futs = [ex.submit(_fetch_one, it) for it in items]
-                extracted = [f.result() for f in as_completed(futs)]
+                for done_i, f in enumerate(as_completed(futs), start=1):
+                    extracted.append(f.result())
+                    if done_i % 40 == 0 or done_i == len(items):
+                        print(f"    [progress] {cfg.name} {done_i}/{len(items)} scenes", flush=True)
         else:
             extracted = [_fetch_one(it) for it in items]
 
@@ -927,7 +1040,8 @@ def build_real_hab_dataset(
     erie_nccos_dir: Optional[str] = None,
     sanity_check_only: bool = False,
     resume: bool = True,
-    workers: int = 4,
+    workers: int = 10,
+    include_extra_bands: bool = False,
 ) -> Path:
     out_root = Path(out_dir)
     cache_dir = out_root / "raw_cache"
@@ -986,6 +1100,7 @@ def build_real_hab_dataset(
                     max_items_per_year=60 if sanity_check_only else 450,
                     erie_nccos_dir=erie_nccos_dir,
                     workers=workers,
+                    include_extra_bands=include_extra_bands,
                 )
                 loaded = {
                     **met,
@@ -1084,7 +1199,8 @@ def main() -> None:
     p.add_argument("--erie-nccos-dir", type=str, default="")
     p.add_argument("--sanity-check-only", action="store_true")
     p.add_argument("--no-resume", action="store_true")
-    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--workers", type=int, default=10)
+    p.add_argument("--include-extra-bands", action="store_true")
     args = p.parse_args()
 
     lakes = [x.strip() for x in args.lakes.split(",") if x.strip()]
@@ -1101,6 +1217,7 @@ def main() -> None:
         sanity_check_only=args.sanity_check_only,
         resume=not args.no_resume,
         workers=args.workers,
+        include_extra_bands=args.include_extra_bands,
     )
 
 
