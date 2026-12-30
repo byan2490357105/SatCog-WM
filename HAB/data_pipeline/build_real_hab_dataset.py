@@ -22,6 +22,7 @@ Meteorology:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import argparse
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -275,10 +276,7 @@ def _decode_wqsf_bad_mask(wqsf_arr: np.ndarray, var: Any) -> Tuple[np.ndarray, n
         "INVALID",
         "COSMETIC",
         "SATURATED",
-        "SUSPECT",
         "SNOW_ICE",
-        "AC_FAIL",
-        "HIGHGLINT",
     }
     for name, bit in zip(meanings, masks):
         bit_u = np.uint64(int(bit))
@@ -576,6 +574,7 @@ def _fetch_lake_satellite_stack(
     source: str,
     max_items_per_year: int = 450,
     erie_nccos_dir: Optional[str] = None,
+    workers: int = 4,
 ) -> Dict[str, Any]:
     n_days = len(days)
     day_to_idx = {d: i for i, d in enumerate(days)}
@@ -618,26 +617,38 @@ def _fetch_lake_satellite_stack(
             max_items=max_items_per_year,
         )
         items = list(search.items())
-        for item in items:
+
+        def _fetch_one(item: Any) -> Tuple[str, Optional[Dict[str, np.ndarray]], Optional[np.ndarray], Optional[np.ndarray], Dict[str, str]]:
             dt_str = item.datetime.strftime("%Y-%m-%d") if item.datetime else ""
             if dt_str not in day_to_idx:
-                continue
-            di = day_to_idx[dt_str]
+                return "", None, None, None, {}
             try:
                 if collection == "sentinel-3-olci-wfr-l2-netcdf":
                     gvals, is_land, is_bad, disc = _extract_olci_day_item(item, dst_lat, dst_lon)
-                    if disc and not discovered_assets:
-                        discovered_assets = disc
-                else:
-                    gvals, is_land, is_bad = _extract_s2_day_item(item, cfg, dst_lat, dst_lon)
+                    return dt_str, gvals, is_land, is_bad, disc
+                gvals, is_land, is_bad = _extract_s2_day_item(item, cfg, dst_lat, dst_lon)
+                return dt_str, gvals, is_land, is_bad, {}
             except Exception as exc:  # keep long multi-year jobs resilient to single bad granule
                 print(f"    [warn] {cfg.name} {dt_str} ({item.id}): {exc}")
+                return dt_str, None, None, None, {}
+
+        if workers > 1 and len(items) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = [ex.submit(_fetch_one, it) for it in items]
+                extracted = [f.result() for f in as_completed(futs)]
+        else:
+            extracted = [_fetch_one(it) for it in items]
+
+        # Deterministic sort by date before merging best clear-sky frame per day
+        extracted.sort(key=lambda x: x[0])
+        for dt_str, gvals, is_land, is_bad, disc in extracted:
+            if not dt_str or gvals is None or is_land is None or is_bad is None:
                 continue
-            if gvals is None or is_land is None or is_bad is None:
-                continue
+            if disc and not discovered_assets:
+                discovered_assets = disc
+            di = day_to_idx[dt_str]
             valid_scene_count += 1
             land_votes += is_land.astype(np.int32)
-            # Keep clearer observation if multiple granules hit same day
             prev_clear = int(np.sum(cloud_stack[di] < 0.5))
             cur_clear = int(np.sum(~is_bad))
             if cur_clear > prev_clear:
@@ -722,6 +733,7 @@ def _window_lake_year(
     ws = year_npz["wind_speed_ms"]     # (D,)
     prev_w3 = year_npz["prev_wind_3d_ms"]
     temp = year_npz["temp_c"]          # (D,)
+    dates = np.asarray(year_npz["dates"]).astype(str)
     n_days = ci.shape[0]
     wm = static_ctx[0] > 0.5
 
@@ -736,6 +748,7 @@ def _window_lake_year(
     samples_fai, samples_wst, samples_cloud, samples_met = [], [], [], []
     samples_action, samples_surf, samples_sub = [], [], []
     samples_basin, samples_wd, samples_has_sub = [], [], []
+    samples_wdates, samples_tdates = [], []
 
     for start in range(0, max(0, n_days - seq_len + 1), stride):
         end = start + seq_len
@@ -773,6 +786,8 @@ def _window_lake_year(
         samples_basin.append(cfg.basin_id)
         samples_wd.append(is_wd)
         samples_has_sub.append(0)
+        samples_wdates.append(dates[start:end])
+        samples_tdates.append(str(dates[end - 1]))
 
     if not samples_static:
         return {}
@@ -789,6 +804,8 @@ def _window_lake_year(
         "basin_id": np.array(samples_basin, dtype=np.int64),
         "is_wind_drop": np.array(samples_wd, dtype=np.int64),
         "has_sub_gt": np.array(samples_has_sub, dtype=np.int64),
+        "window_dates": np.stack(samples_wdates, axis=0),
+        "target_dates": np.array(samples_tdates),
     }
 
 
@@ -826,6 +843,7 @@ def build_real_hab_dataset(
     erie_nccos_dir: Optional[str] = None,
     sanity_check_only: bool = False,
     resume: bool = True,
+    workers: int = 4,
 ) -> Path:
     out_root = Path(out_dir)
     cache_dir = out_root / "raw_cache"
@@ -882,6 +900,7 @@ def build_real_hab_dataset(
                     source=source,
                     max_items_per_year=60 if sanity_check_only else 450,
                     erie_nccos_dir=erie_nccos_dir,
+                    workers=workers,
                 )
                 loaded = {
                     **met,
@@ -964,6 +983,7 @@ def main() -> None:
     p.add_argument("--erie-nccos-dir", type=str, default="")
     p.add_argument("--sanity-check-only", action="store_true")
     p.add_argument("--no-resume", action="store_true")
+    p.add_argument("--workers", type=int, default=4)
     args = p.parse_args()
 
     lakes = [x.strip() for x in args.lakes.split(",") if x.strip()]
@@ -979,6 +999,7 @@ def main() -> None:
         erie_nccos_dir=args.erie_nccos_dir or None,
         sanity_check_only=args.sanity_check_only,
         resume=not args.no_resume,
+        workers=args.workers,
     )
 
 

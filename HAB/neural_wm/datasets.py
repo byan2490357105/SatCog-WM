@@ -34,6 +34,10 @@ class SatHABRealTSDataset(Dataset):
         self.basin_id = data["basin_id"][idx].astype(np.int64)
         self.is_wind_drop = data["is_wind_drop"][idx].astype(np.int64)
         self.has_sub_gt = data["has_sub_gt"][idx].astype(np.int64)
+        if "target_dates" in data:
+            self.target_dates = data["target_dates"][idx].astype(str)
+        else:
+            self.target_dates = np.array(["" for _ in range(len(idx))])
 
     def __len__(self) -> int:
         return int(self.static_ctx.shape[0])
@@ -52,6 +56,7 @@ class SatHABRealTSDataset(Dataset):
             "basin_id": torch.tensor(self.basin_id[i], dtype=torch.long),
             "is_wind_drop": torch.tensor(self.is_wind_drop[i], dtype=torch.long),
             "has_sub_gt": torch.tensor(self.has_sub_gt[i], dtype=torch.long),
+            "target_date": str(self.target_dates[i]),
         }
 
 
@@ -132,4 +137,5 @@ class HABSyntheticSmokeDataset(Dataset):
             "surf_gt": surf_gt,
             "sub_gt": sub_gt,
             "has_sub_gt": torch.tensor(1, dtype=torch.long),
+            "target_date": f"2023-07-{10 + (idx % 15):02d}",
         }

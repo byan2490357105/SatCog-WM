@@ -288,23 +288,35 @@ class SparsePointToFieldAssimilator(nn.Module):
         s16: torch.Tensor,         # (B, 64, 16, 16)
         probe_vals: torch.Tensor,  # (B, 1, 64, 64)
         probe_mask: torch.Tensor,  # (B, 1, 64, 64) binary {0, 1}
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        prior_pred_64: Optional[torch.Tensor] = None,
+        prior_std_64: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         water_64 = static_ctx[:, 0:1]
         water_16 = F.avg_pool2d(water_64, kernel_size=4, stride=4)
         has_probe = (probe_mask.sum(dim=(1, 2, 3), keepdim=True) > 0.5).to(dtype=mu.dtype)
 
-        p_in = torch.cat([probe_vals * probe_mask, probe_mask, water_64], dim=1)
+        if prior_pred_64 is not None and prior_std_64 is not None:
+            innov = torch.abs(probe_vals - prior_pred_64) / (prior_std_64 + 0.12)
+            # Robust Cauchy trust gate attenuates extreme (>2.2 sigma) single-sensor biofouling spikes
+            trust_64 = 1.0 / (1.0 + (F.relu(innov - 2.2) / 1.5) ** 2)
+            biofouling_score = (innov * probe_mask).amax(dim=(1, 2, 3)) * has_probe.view(-1)
+            eff_mask = probe_mask * trust_64
+        else:
+            biofouling_score = torch.zeros(mu.shape[0], device=mu.device, dtype=mu.dtype)
+            eff_mask = probe_mask
+
+        p_in = torch.cat([probe_vals * eff_mask, eff_mask, water_64], dim=1)
         p_feat = self.probe_enc(p_in)
         prop_feat = self.prop(torch.cat([p_feat, s16], dim=1)) * water_16
 
-        probe_dens_16 = F.max_pool2d(probe_mask, kernel_size=4, stride=4)
+        probe_dens_16 = F.max_pool2d(eff_mask, kernel_size=4, stride=4)
         p_gain = torch.sigmoid(self.gate_head(torch.cat([prop_feat, probe_dens_16], dim=1))) * has_probe
         delta_mu = self.delta_mu_head(torch.cat([prop_feat, mu], dim=1))
         var_shrink = F.softplus(self.var_shrink_head(torch.cat([prop_feat, mu], dim=1)))
 
         mu_upd = mu + p_gain * delta_mu
         lv_upd = torch.clamp(logvar - p_gain * var_shrink, min=-6.0, max=-1.0)
-        return mu_upd, lv_upd
+        return mu_upd, lv_upd, biofouling_score
 
 
 def select_top_k_probes(
@@ -481,8 +493,12 @@ class SatHABJEPAWorldModel(nn.Module):
         s16: torch.Tensor,
         probe_vals: torch.Tensor,
         probe_mask: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        return self.point_assimilator(mu, logvar, static_ctx, s16, probe_vals, probe_mask)
+        prior_pred_64: Optional[torch.Tensor] = None,
+        prior_std_64: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.point_assimilator(
+            mu, logvar, static_ctx, s16, probe_vals, probe_mask, prior_pred_64=prior_pred_64, prior_std_64=prior_std_64
+        )
 
     @torch.no_grad()
     def compute_decision_aware_voi_map(
@@ -529,6 +545,70 @@ class SatHABJEPAWorldModel(nn.Module):
         voi_map = epistemic_std * (0.20 + 0.80 * corridor) * (0.25 + 0.75 * ambiguity) * water_mask
         return voi_map, epistemic_std * water_mask
 
+    @torch.no_grad()
+    def compute_counterfactual_evsi(
+        self,
+        h: torch.Tensor,
+        mu: torch.Tensor,
+        logvar: torch.Tensor,
+        static_ctx: torch.Tensor,
+        intake_value: torch.Tensor,
+        candidate_actions: Dict[str, Tuple[torch.Tensor, float]],
+        met_seq: torch.Tensor,
+        top_m: int = 6,
+        n_samples: int = 6,
+        avail_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[List[Dict[str, Any]], str, float]:
+        """True Expected Value of Sample Information (EVSI): evaluates whether probing (r,c) flips optimal action."""
+        s32, s16 = self.encoder.encode_static(static_ctx)
+        voi_map, std_map = self.compute_decision_aware_voi_map(
+            mu, logvar, static_ctx, intake_value, met_seq[:, 0], h, s32
+        )
+        base_pols = self.evaluate_counterfactual_policy(
+            h, mu, static_ctx, intake_value, candidate_actions, met_seq, n_samples=n_samples
+        )
+        best_base = min(base_pols.items(), key=lambda kv: kv[1]["score"])
+        best_base_name, r0 = best_base[0], best_base[1]["score"]
+
+        cand_region = avail_mask if avail_mask is not None else static_ctx[:, 0:1]
+        _, coords_batch = select_top_k_probes(voi_map, cand_region, k=top_m, min_sep_cells=6)
+        coords = coords_batch[0] if coords_batch else []
+
+        _, sc_log, bc_log, _ = self.probe(h, mu, static_ctx, s32, obs_fai=None, cloud_mask=None)
+        prior_col = torch.clamp(0.55 * torch.sigmoid(sc_log) + 0.65 * torch.sigmoid(bc_log), 0.0, 1.0)
+        p_std_64 = torch.clamp(std_map, 0.05, 0.40)
+
+        ranked: List[Dict[str, Any]] = []
+        for r, c in coords:
+            pm = torch.zeros_like(prior_col)
+            pm[0, 0, r, c] = 1.0
+            y_hi = torch.clamp(prior_col + 1.5 * p_std_64, 0.0, 1.0) * pm
+            y_lo = torch.clamp(prior_col - 1.5 * p_std_64, 0.0, 1.0) * pm
+
+            mu_hi, _, _ = self.assimilate_sparse_probes(mu, logvar, static_ctx, s16, y_hi, pm, prior_col, p_std_64)
+            mu_lo, _, _ = self.assimilate_sparse_probes(mu, logvar, static_ctx, s16, y_lo, pm, prior_col, p_std_64)
+
+            pol_hi = self.evaluate_counterfactual_policy(
+                h, mu_hi, static_ctx, intake_value, candidate_actions, met_seq, n_samples=n_samples
+            )
+            pol_lo = self.evaluate_counterfactual_policy(
+                h, mu_lo, static_ctx, intake_value, candidate_actions, met_seq, n_samples=n_samples
+            )
+            best_hi_name, r_hi = min(pol_hi.items(), key=lambda kv: kv[1]["score"])[0], min(v["score"] for v in pol_hi.values())
+            best_lo_name, r_lo = min(pol_lo.items(), key=lambda kv: kv[1]["score"])[0], min(v["score"] for v in pol_lo.values())
+            evsi = max(0.0, float(r0 - 0.5 * (r_hi + r_lo)))
+            ranked.append(
+                {
+                    "rc": (int(r), int(c)),
+                    "evsi": round(evsi, 3),
+                    "flips_decision": bool(best_hi_name != best_lo_name or best_hi_name != best_base_name or best_lo_name != best_base_name),
+                    "best_hi": best_hi_name,
+                    "best_lo": best_lo_name,
+                }
+            )
+        ranked.sort(key=lambda d: (d["evsi"], d["flips_decision"]), reverse=True)
+        return ranked, best_base_name, float(r0)
+
     def forward_sequence(
         self,
         static_ctx: torch.Tensor,   # (B, 5, 64, 64)
@@ -558,28 +638,31 @@ class SatHABJEPAWorldModel(nn.Module):
             mu_q, lv_q, surf_vis, sub_vis = self.encoder.encode_obs(
                 h, s16, obs_fai_seq[:, t], obs_wst_seq[:, t], cloud_seq[:, t], met_seq[:, t]
             )
-            if probe_vals_seq is not None and probe_mask_seq is not None:
-                mu_q, lv_q = self.point_assimilator(
-                    mu_q, lv_q, static_ctx, s16, probe_vals_seq[:, t], probe_mask_seq[:, t]
-                )
             z_post = self.reparameterize(mu_q, lv_q, deterministic=deterministic)
 
             if t == 0 or prev_mu_p is None or prev_lv_p is None:
-                z_t = z_post
+                z_sat = z_post
+                lv_sat = lv_q
                 mu_p_cur = torch.zeros_like(mu_q)
                 lv_p_cur = torch.zeros_like(lv_q)
                 surp = torch.zeros(b, device=static_ctx.device, dtype=mu_q.dtype)
-                z0_state = z_t
+                z0_state = z_sat
             else:
                 k_gain = self._dual_kalman_gain(h, surf_vis, sub_vis)
-                z_t = k_gain * z_post + (1.0 - k_gain) * prev_mu_p
-                if probe_vals_seq is not None and probe_mask_seq is not None:
-                    z_t, lv_q = self.point_assimilator(
-                        z_t, lv_q, static_ctx, s16, probe_vals_seq[:, t], probe_mask_seq[:, t]
-                    )
+                z_sat = k_gain * z_post + (1.0 - k_gain) * prev_mu_p
+                lv_sat = k_gain * lv_q + (1.0 - k_gain) * prev_lv_p
                 mu_p_cur = prev_mu_p
                 lv_p_cur = prev_lv_p
                 surp = self.compute_surprise(mu_q, lv_q, mu_p_cur, lv_p_cur, obs_vis=surf_vis)
+
+            # Single unified sparse point-to-field Bayesian probe update (consistent between train & test)
+            if probe_vals_seq is not None and probe_mask_seq is not None:
+                z_t, lv_q, _ = self.point_assimilator(
+                    z_sat, lv_sat, static_ctx, s16, probe_vals_seq[:, t], probe_mask_seq[:, t]
+                )
+            else:
+                z_t = z_sat
+                lv_q = lv_sat
 
             # Causal RSSM alignment: decode step t from (h_t, z_t), then transition t -> t+1
             s_log, sc_log, bc_log, f_pred = self.probe(
@@ -751,6 +834,7 @@ class SatHABJEPALoss(nn.Module):
         cloud_mask: torch.Tensor,       # (B, T, 1, 64, 64)
         water_mask: torch.Tensor,       # (B, 1, 64, 64)
         has_sub_gt: Optional[torch.Tensor] = None,  # (B,) 1=physics sim with B_sub GT, 0=real sat
+        met_seq: Optional[torch.Tensor] = None,     # (B, T, 7) enables cross-regime mass conservation
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         wm = water_mask.unsqueeze(1).expand_as(surf_gt)
         clear_m = (1.0 - cloud_mask) * wm
@@ -764,15 +848,27 @@ class SatHABJEPALoss(nn.Module):
         surf_pred = torch.sigmoid(out["surf_conc_logits"])
         l1_surf = (F.smooth_l1_loss(surf_pred, torch.clamp(surf_gt, 0.0, 1.0), reduction="none") * clear_m).sum() / clear_den
 
+        sub_pred = torch.sigmoid(out["sub_conc_logits"])
         # Optional subsurface supervision (active ONLY when true B_sub exists, i.e., physics sim)
         if has_sub_gt is not None and bool(has_sub_gt.any()):
             sub_w = has_sub_gt.float().view(-1, 1, 1, 1, 1) * wm
-            sub_pred = torch.sigmoid(out["sub_conc_logits"])
             sub_loss = (
                 F.smooth_l1_loss(sub_pred, torch.clamp(sub_gt, 0.0, 1.0), reduction="none") * sub_w
             ).sum() / (sub_w.sum() + 1e-6)
         else:
             sub_loss = torch.zeros((), device=surf_gt.device, dtype=surf_gt.dtype)
+
+        # Cross-regime mass conservation self-supervision: wind-drop surfacing must draw from latent B_sub
+        mass_cons_loss = torch.zeros((), device=surf_gt.device, dtype=surf_gt.dtype)
+        if met_seq is not None and surf_pred.shape[1] > 1:
+            wd_mask = (met_seq[:, 1:, 5] > 0.15).float().view(surf_pred.shape[0], surf_pred.shape[1] - 1, 1, 1, 1)
+            if bool((wd_mask > 0.0).any()):
+                surf_jump = F.relu(surf_pred[:, 1:] - surf_pred[:, :-1])
+                excess_surfacing = (F.relu(surf_jump - sub_pred[:, :-1]) * wm[:, 1:]).mean(dim=(2, 3, 4), keepdim=True)
+                col_prev = (surf_pred[:, :-1] + sub_pred[:, :-1]) * wm[:, :-1]
+                col_curr = (surf_pred[:, 1:] + sub_pred[:, 1:]) * wm[:, 1:]
+                col_drift = torch.abs(col_curr.mean(dim=(2, 3, 4), keepdim=True) - col_prev.mean(dim=(2, 3, 4), keepdim=True))
+                mass_cons_loss = ((excess_surfacing + 0.5 * col_drift) * wd_mask).sum() / (wd_mask.sum() + 1e-6)
 
         # Coarse 16x16 FAI self-supervised consistency
         fai_gt_16 = F.avg_pool2d(surf_gt.flatten(0, 1), kernel_size=4, stride=4).view_as(out["fai_preds"])
@@ -803,6 +899,7 @@ class SatHABJEPALoss(nn.Module):
             + 1.5 * l1_surf
             + 1.2 * sub_loss
             + 0.25 * fai_mse
+            + 0.25 * mass_cons_loss
             + self.kl_weight * kl_loss
             + 0.15 * ov_loss
         )
@@ -811,6 +908,7 @@ class SatHABJEPALoss(nn.Module):
             "loss_surf_seg": float((bce_surf + 0.7 * dice_surf).item()),
             "loss_surf_l1": float(l1_surf.item()),
             "loss_sub": float(sub_loss.item()),
+            "loss_mass_cons": float(mass_cons_loss.item()),
             "loss_kl": float(kl_loss.item()),
             "loss_overshoot": float(ov_loss.item()),
         }

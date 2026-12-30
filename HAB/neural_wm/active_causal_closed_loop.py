@@ -26,12 +26,13 @@ if str(SCRIPT_DIR) not in sys.path:
 if str(PHYSICS_DIR) not in sys.path:
     sys.path.insert(0, str(PHYSICS_DIR))
 
-from dataset_bridge import export_hab_paired_dataset, _make_interception_intervention
+from dataset_bridge import export_hab_paired_dataset
 from datasets import SatHABPairedPhysicsDataset
 from hydro_buoyancy_solver import (
     ContinuousHABPhysics,
     DiversionGate,
     HABInterventionSpec,
+    LakeSpec,
     SkimmerFleet,
     build_chaohu_west_basin,
     build_erie_west_basin,
@@ -224,6 +225,79 @@ def _build_intervention_tensor(spec: HABInterventionSpec, horizon: int = 8) -> t
     return torch.from_numpy(arr)
 
 
+def _make_sector_intervention(lake: LakeSpec, sector: str, wind_drop_hour: int) -> HABInterventionSpec:
+    """Build Sector A (primary intake corridor) or Sector B (secondary/flank corridor) interception plan."""
+    coords = lake.intake_coords
+    ir, ic = coords[0] if (sector == "sector_a" or len(coords) < 2) else coords[1]
+    pr, pc = np.unravel_index(int(np.argmax(lake.chronic_bloom_prior)), lake.chronic_bloom_prior.shape)
+    if sector == "sector_b":
+        # Shift interception toward secondary intake / eastern or northern flank
+        pr = int(np.clip(round(0.65 * pr + 0.35 * ir), 4, lake.size - 5))
+        pc = int(np.clip(round(0.65 * pc + 0.35 * ic), 4, lake.size - 5))
+    mr, mc = int(round(0.55 * pr + 0.45 * ir)), int(round(0.55 * pc + 0.45 * ic))
+    dr, dc = ir - pr, ic - pc
+    norm = max(1.0, float(np.hypot(dr, dc)))
+    perp_r, perp_c = -dc / norm, dr / norm
+    half_span = 8.0
+
+    p0 = (int(np.clip(round(mr - perp_r * half_span), 2, lake.size - 3)), int(np.clip(round(mc - perp_c * half_span), 2, lake.size - 3)))
+    p1 = (int(np.clip(round(mr), 2, lake.size - 3)), int(np.clip(round(mc), 2, lake.size - 3)))
+    p2 = (int(np.clip(round(mr + perp_r * half_span), 2, lake.size - 3)), int(np.clip(round(mc + perp_c * half_span), 2, lake.size - 3)))
+
+    skimmer = SkimmerFleet(
+        name=f"Skimmer_{sector}",
+        waypoints=[p0, p1, p2, (int(round(0.8 * ir + 0.2 * mr)), int(round(0.8 * ic + 0.2 * mc)))],
+        radius_cells=3.1,
+        speed_cells_per_hr=1.5,
+        surf_removal_frac_hr=0.70,
+        sub_removal_frac_hr=0.42,
+        start_hour=max(2, wind_drop_hour - 2),
+    )
+    rr, cc = np.mgrid[0:lake.size, 0:lake.size]
+    proj_n = (rr - mr) * (dr / norm) + (cc - mc) * (dc / norm)
+    proj_t = (rr - mr) * perp_r + (cc - mc) * perp_c
+    boom = ((np.abs(proj_n) <= 1.1) & (np.abs(proj_t) <= half_span) & lake.water_mask).astype(np.float32)
+
+    diversion = DiversionGate(
+        name=f"Flushing_{sector}",
+        origin_rc=lake.diversion_origin_rc,
+        dir_en=lake.diversion_dir_en,
+        peak_speed_ms=0.22,
+        plume_radius_cells=9.0,
+        dilution_rate_hr=0.045,
+        start_hour=max(2, wind_drop_hour - 2),
+    )
+    return HABInterventionSpec(
+        name=f"Targeted_{sector}",
+        mode="targeted_pre_surfacing",
+        skimmer=skimmer,
+        boom_mask=boom,
+        diversion=diversion,
+        issued_hour=max(0, wind_drop_hour - 4),
+        lead_time_hours=2,
+    )
+
+
+def _scenario_init(lake: LakeSpec, regime: str, seed: int) -> Tuple[np.ndarray, np.ndarray, float]:
+    """Generate (initial_sub, initial_surf, wind_dir_deg) for true_crisis, false_alarm, or off_axis."""
+    base = lake.chronic_bloom_prior.astype(np.float64)
+    if regime == "false_alarm":
+        # Strong wind drops identically, but actual offshore B_sub seed bank is minimal!
+        return 0.07 * base, 0.01 * base, 40.0
+    if regime == "off_axis":
+        # Shift bloom core toward secondary flank and rotate wind toward Sector B
+        rr, cc = np.mgrid[0:lake.size, 0:lake.size]
+        coords = lake.intake_coords
+        ir, ic = coords[1] if len(coords) > 1 else coords[0]
+        pr = int(np.clip(round(0.55 * lake.size), 8, lake.size - 8))
+        pc = int(np.clip(round(0.52 * ic + 0.48 * (lake.size * 0.45)), 8, lake.size - 8))
+        shifted = np.where(lake.water_mask, 0.92 * np.exp(-0.5 * (((rr - pr) / 7.5) ** 2 + ((cc - pc) / 7.5) ** 2)), 0.0)
+        angle = float(np.rad2deg(np.arctan2(pr - ir, ic - pc)))
+        return 0.86 * shifted, 0.14 * shifted, angle
+    # true_crisis
+    return 0.86 * base, 0.14 * base, 40.0
+
+
 def evaluate_7_strategies(
     model: SatHABJEPAWorldModel,
     device: torch.device,
@@ -231,10 +305,11 @@ def evaluate_7_strategies(
     cloud_q: float = 0.72,
     sar_noise_ms: float = 0.22,
     biofouling_bias: float = 0.0,
-) -> Dict[str, Dict[str, float]]:
-    """Run 7 non-strawman strategies across 3 basins x 3 seeds = 9 episodes."""
+) -> Dict[str, Any]:
+    """Run 7 non-strawman strategies across 3 basins x 3 regimes (true_crisis, false_alarm, off_axis) x 2 seeds."""
     model.eval()
     builders = [build_taihu_north_basin, build_chaohu_west_basin, build_erie_west_basin]
+    regimes = ("true_crisis", "false_alarm", "off_axis")
     strat_names = [
         "No-Intervention",
         "Reactive-FAI (Optimized)",
@@ -244,143 +319,185 @@ def evaluate_7_strategies(
         "MaxVar-Active-SatHAB (K=2)",
         "Decision-Aware-VoI-SatHAB (Ours)",
     ]
-    accum: Dict[str, List[Dict[str, float]]] = {s: [] for s in strat_names}
+    accum: Dict[str, List[Dict[str, Any]]] = {s: [] for s in strat_names}
+    probe_cost_pct = 0.55
 
     for b_fn in builders:
         lake = b_fn(64)
         sc_t = torch.from_numpy(lake_to_static_ctx(lake)).unsqueeze(0).to(device)
         iv_t = torch.from_numpy(lake.intake_sensitivity).unsqueeze(0).to(device)
-        rng = np.random.default_rng(100)
-        cand_spec = _make_interception_intervention(lake, wind_drop_hour=30, rng=rng)
-        cand_act_t = _build_intervention_tensor(cand_spec, horizon=8).to(device)
-        zero_act_t = torch.zeros_like(cand_act_t)
+        spec_a = _make_sector_intervention(lake, "sector_a", wind_drop_hour=30)
+        spec_b = _make_sector_intervention(lake, "sector_b", wind_drop_hour=30)
+        act_a = _build_intervention_tensor(spec_a, horizon=8).to(device)
+        act_b = _build_intervention_tensor(spec_b, horizon=8).to(device)
+        zero_act = torch.zeros_like(act_a)
+        cand_actions = {"none": (zero_act, 0.0), "sector_a": (act_a, 2.6), "sector_b": (act_b, 2.6)}
 
-        for sd in (42, 123, 2026):
-            for strat in strat_names:
-                sim = ContinuousHABPhysics(lake, seed=sd, wind_drop_hour=30, wind_dir_deg_east_ccw=40.0)
-                if strat == "Static-Corridor-Defense":
-                    sim.schedule_intervention(
-                        HABInterventionSpec(
-                            name="Static_Always_On",
-                            mode="targeted_pre_surfacing",
-                            skimmer=cand_spec.skimmer,
-                            boom_mask=cand_spec.boom_mask,
-                            diversion=cand_spec.diversion,
-                            issued_hour=0,
-                            lead_time_hours=2,
-                        )
+        for regime in regimes:
+            init_sub, init_surf, wind_deg = _scenario_init(lake, regime, seed=0)
+            for sd in (42, 123):
+                for strat in strat_names:
+                    sim = ContinuousHABPhysics(
+                        lake, seed=sd, initial_sub=init_sub.copy(), initial_surf=init_surf.copy(),
+                        wind_drop_hour=30, wind_dir_deg_east_ccw=wind_deg,
                     )
-                elif strat == "Blind-Lakewide-Shutdown":
-                    sim.schedule_intervention(
-                        HABInterventionSpec(name="Blind_Shutdown", mode="blind_lakewide_shutdown", issued_hour=12, lead_time_hours=2)
-                    )
-
-                h = model.init_hidden(1, device, 16)
-                s32, s16 = model.encoder.encode_static(sc_t)
-                prev_mu_p, prev_lv_p = None, None
-                deployed = False
-                wakeups = 0
-                raw_bytes_tot = 0
-                dl_bytes_tot = 0
-                reactive_done = False
-
-                # Evaluate in 6-hour satellite frames across 96h (16 frames)
-                for frame_idx in range(16):
-                    for _ in range(6):
-                        sim.step()
-                    obs = sim.observe_satellite(cloud_quantile=cloud_q, sar_wind_noise_ms=sar_noise_ms)
-                    raw_bytes_tot += 18 * 1024 * 1024
-
-                    if strat == "Reactive-FAI (Optimized)" and not reactive_done:
-                        vis_fai_area = float(np.nansum(obs.fai_obs > 0.16) * ((lake.cell_size_m / 1000.0) ** 2))
-                        if vis_fai_area >= 2.2:
-                            sim.schedule_intervention(
-                                HABInterventionSpec(
-                                    name="Reactive_Optimized",
-                                    mode="targeted_pre_surfacing",
-                                    skimmer=cand_spec.skimmer,
-                                    boom_mask=cand_spec.boom_mask,
-                                    diversion=None,
-                                    issued_hour=sim.hour_idx,
-                                    lead_time_hours=2,
-                                )
+                    if strat == "Static-Corridor-Defense":
+                        sim.schedule_intervention(
+                            HABInterventionSpec(
+                                name="Static_Always_On", mode="targeted_pre_surfacing",
+                                skimmer=spec_a.skimmer, boom_mask=spec_a.boom_mask, diversion=spec_a.diversion,
+                                issued_hour=0, lead_time_hours=2,
                             )
-                            reactive_done = True
+                        )
+                    elif strat == "Blind-Lakewide-Shutdown":
+                        sim.schedule_intervention(
+                            HABInterventionSpec(name="Blind_Shutdown", mode="blind_lakewide_shutdown", issued_hour=12, lead_time_hours=2)
+                        )
 
-                    if strat in ("Passive-SatHAB-WM (K=0)", "MaxVar-Active-SatHAB (K=2)", "Decision-Aware-VoI-SatHAB (Ours)"):
-                        fai_t = torch.from_numpy(np.nan_to_num(obs.fai_obs, nan=0.0)).view(1, 1, 64, 64).to(device)
-                        wst_n = np.clip((np.nan_to_num(obs.wst_obs, nan=25.0) - 10.0) / 25.0, 0.0, 1.5).astype(np.float32)
-                        wst_t = torch.from_numpy(wst_n).view(1, 1, 64, 64).to(device)
-                        cl_t = torch.from_numpy(obs.cloud_mask).view(1, 1, 64, 64).to(device)
-                        met_t = torch.from_numpy(sim.get_met_vec(obs)).view(1, 7).to(device)
-                        act_cur = torch.from_numpy(sim.last_action_tensor).view(1, 3, 64, 64).to(device)
+                    h = model.init_hidden(1, device, 16)
+                    s32, s16 = model.encoder.encode_static(sc_t)
+                    prev_mu_p, prev_lv_p = None, None
+                    deployed = False
+                    wakeups = 0
+                    probes_used = 0
+                    bio_alerts = 0
+                    false_dispatch = 0
+                    raw_bytes_tot = 0
+                    dl_bytes_tot = 0
+                    reactive_done = False
 
-                        with torch.no_grad():
-                            mu_q, lv_q, surf_vis, sub_vis = model.encoder.encode_obs(h, s16, fai_t, wst_t, cl_t, met_t)
-                            if prev_mu_p is None:
-                                z_t = mu_q
-                                surp = 0.0
-                            else:
-                                kg = model._dual_kalman_gain(h, surf_vis, sub_vis)
-                                z_t = kg * mu_q + (1.0 - kg) * prev_mu_p
-                                surp = float(model.compute_surprise(mu_q, lv_q, prev_mu_p, prev_lv_p, obs_vis=surf_vis).item())
+                    for _frame_idx in range(16):
+                        for _ in range(6):
+                            sim.step()
+                        obs = sim.observe_satellite(cloud_quantile=cloud_q, sar_wind_noise_ms=sar_noise_ms)
+                        raw_bytes_tot += 18 * 1024 * 1024
 
-                            # Wakeup on latent surprise OR SAR wind-drop regime shift
-                            sar_drop = float(met_t[0, 5].item()) > 0.28 and sim.wind_speed_ms <= 4.2
-                            if not deployed and (surp >= surprise_thresh or sar_drop):
-                                wakeups += 1
-                                dl_bytes_tot += 1640
-                                if strat != "Passive-SatHAB-WM (K=0)":
-                                    voi_m, std_m = model.compute_decision_aware_voi_map(mu_q, lv_q, sc_t, iv_t, met_t, h, s32)
-                                    score = std_m if strat == "MaxVar-Active-SatHAB (K=2)" else voi_m
-                                    p_mask, _ = select_top_k_probes(score, sc_t[:, 0:1], k=2, min_sep_cells=6)
-                                    # Reveal true subsurface + surface biomass with optional biofouling bias
-                                    true_col = np.clip(0.55 * sim.B_surf + 0.65 * sim.B_sub + biofouling_bias, 0.0, 1.5).astype(np.float32)
-                                    p_vals = torch.from_numpy(true_col).view(1, 1, 64, 64).to(device) * p_mask
-                                    z_t, lv_q = model.assimilate_sparse_probes(z_t, lv_q, sc_t, s16, p_vals, p_mask)
-
-                                met_roll = met_t.unsqueeze(1).repeat(1, 8, 1)
-                                pols = model.evaluate_counterfactual_policy(
-                                    h, z_t, sc_t, iv_t,
-                                    {"none": (zero_act_t, 0.0), "targeted": (cand_act_t, 2.6)},
-                                    met_roll, n_samples=8,
-                                )
-                                if pols["targeted"]["score"] <= pols["none"]["score"] + 1.0:
-                                    sim.schedule_intervention(
-                                        HABInterventionSpec(
-                                            name=f"{strat}_Dispatch",
-                                            mode="targeted_pre_surfacing",
-                                            skimmer=cand_spec.skimmer,
-                                            boom_mask=cand_spec.boom_mask,
-                                            diversion=cand_spec.diversion,
-                                            issued_hour=sim.hour_idx,
-                                            lead_time_hours=2,
-                                        )
+                        if strat == "Reactive-FAI (Optimized)" and not reactive_done:
+                            vis_fai_area = float(np.nansum(obs.fai_obs > 0.16) * ((lake.cell_size_m / 1000.0) ** 2))
+                            if vis_fai_area >= 2.2:
+                                sim.schedule_intervention(
+                                    HABInterventionSpec(
+                                        name="Reactive_Optimized", mode="targeted_pre_surfacing",
+                                        skimmer=spec_a.skimmer, boom_mask=spec_a.boom_mask, diversion=None,
+                                        issued_hour=sim.hour_idx, lead_time_hours=2,
                                     )
-                                    deployed = True
-                            else:
-                                dl_bytes_tot += 64
-                            h, prev_mu_p, prev_lv_p = model.transition(h, z_t, s16, act_cur, met_t)
+                                )
+                                reactive_done = True
+                                if regime == "false_alarm":
+                                    false_dispatch = 1
 
-                m = sim.get_metrics()
-                accum[strat].append(
-                    {
-                        "net_prot": float(m["net_intake_protection_pct"]),
-                        "loss": float(m["intake_crisis_loss_pct"]),
-                        "eco": float(m["eco_shutdown_cost_pct"]),
-                        "wake_pct": round(wakeups / 16.0 * 100.0, 2),
-                        "dl_kb": round(dl_bytes_tot / 1024.0, 2),
-                        "comp_pct": round((1.0 - dl_bytes_tot / max(1, raw_bytes_tot)) * 100.0, 5),
-                    }
-                )
+                        if strat in ("Passive-SatHAB-WM (K=0)", "MaxVar-Active-SatHAB (K=2)", "Decision-Aware-VoI-SatHAB (Ours)"):
+                            fai_t = torch.from_numpy(np.nan_to_num(obs.fai_obs, nan=0.0)).view(1, 1, 64, 64).to(device)
+                            wst_n = np.clip((np.nan_to_num(obs.wst_obs, nan=25.0) - 10.0) / 25.0, 0.0, 1.5).astype(np.float32)
+                            wst_t = torch.from_numpy(wst_n).view(1, 1, 64, 64).to(device)
+                            cl_t = torch.from_numpy(obs.cloud_mask).view(1, 1, 64, 64).to(device)
+                            met_t = torch.from_numpy(sim.get_met_vec(obs)).view(1, 7).to(device)
+                            act_cur = torch.from_numpy(sim.last_action_tensor).view(1, 3, 64, 64).to(device)
 
-    summary: Dict[str, Dict[str, float]] = {}
+                            with torch.no_grad():
+                                mu_q, lv_q, surf_vis, sub_vis = model.encoder.encode_obs(h, s16, fai_t, wst_t, cl_t, met_t)
+                                if prev_mu_p is None:
+                                    z_t = mu_q
+                                    surp = 0.0
+                                else:
+                                    kg = model._dual_kalman_gain(h, surf_vis, sub_vis)
+                                    z_t = kg * mu_q + (1.0 - kg) * prev_mu_p
+                                    surp = float(model.compute_surprise(mu_q, lv_q, prev_mu_p, prev_lv_p, obs_vis=surf_vis).item())
+
+                                sar_drop = float(met_t[0, 5].item()) > 0.28 and sim.wind_speed_ms <= 4.2
+                                if not deployed and (surp >= surprise_thresh or sar_drop):
+                                    wakeups += 1
+                                    dl_bytes_tot += 1640
+                                    met_roll = met_t.unsqueeze(1).repeat(1, 8, 1)
+
+                                    if strat == "MaxVar-Active-SatHAB (K=2)":
+                                        _, std_m = model.compute_decision_aware_voi_map(mu_q, lv_q, sc_t, iv_t, met_t, h, s32)
+                                        p_mask, _ = select_top_k_probes(std_m, sc_t[:, 0:1], k=2, min_sep_cells=6)
+                                        probes_used += 2
+                                        sim.eco_shutdown_cost_pct += 2.0 * probe_cost_pct
+                                        true_col = np.clip(0.55 * sim.B_surf + 0.65 * sim.B_sub + biofouling_bias, 0.0, 1.5).astype(np.float32)
+                                        p_vals = torch.from_numpy(true_col).view(1, 1, 64, 64).to(device) * p_mask
+                                        _, sc_p, bc_p, _ = model.probe(h, z_t, sc_t, s32, obs_fai=None, cloud_mask=None)
+                                        p_col = torch.clamp(0.55 * torch.sigmoid(sc_p) + 0.65 * torch.sigmoid(bc_p), 0.0, 1.0)
+                                        p_std = torch.clamp(model.compute_uncertainty_map(lv_q, size=(64, 64)), 0.05, 0.40)
+                                        z_t, lv_q, b_score = model.assimilate_sparse_probes(z_t, lv_q, sc_t, s16, p_vals, p_mask, p_col, p_std)
+                                        if float(b_score.max().item()) > 2.5:
+                                            bio_alerts += 1
+                                    elif strat == "Decision-Aware-VoI-SatHAB (Ours)":
+                                        ranked_evsi, _, _ = model.compute_counterfactual_evsi(
+                                            h, z_t, lv_q, sc_t, iv_t, cand_actions, met_roll, top_m=5, n_samples=4
+                                        )
+                                        # Only dispatch USV probe if EVSI exceeds probe cost (0.55%)
+                                        chosen_rcs = [d["rc"] for d in ranked_evsi[:2] if d["evsi"] > probe_cost_pct or d["flips_decision"]]
+                                        if chosen_rcs:
+                                            p_mask = torch.zeros(1, 1, 64, 64, device=device)
+                                            for pr_r, pr_c in chosen_rcs:
+                                                p_mask[0, 0, pr_r, pr_c] = 1.0
+                                            probes_used += len(chosen_rcs)
+                                            sim.eco_shutdown_cost_pct += len(chosen_rcs) * probe_cost_pct
+                                            true_col = np.clip(0.55 * sim.B_surf + 0.65 * sim.B_sub + biofouling_bias, 0.0, 1.5).astype(np.float32)
+                                            p_vals = torch.from_numpy(true_col).view(1, 1, 64, 64).to(device) * p_mask
+                                            _, sc_p, bc_p, _ = model.probe(h, z_t, sc_t, s32, obs_fai=None, cloud_mask=None)
+                                            p_col = torch.clamp(0.55 * torch.sigmoid(sc_p) + 0.65 * torch.sigmoid(bc_p), 0.0, 1.0)
+                                            p_std = torch.clamp(model.compute_uncertainty_map(lv_q, size=(64, 64)), 0.05, 0.40)
+                                            z_t, lv_q, b_score = model.assimilate_sparse_probes(z_t, lv_q, sc_t, s16, p_vals, p_mask, p_col, p_std)
+                                            if float(b_score.max().item()) > 2.5:
+                                                bio_alerts += 1
+
+                                    pols = model.evaluate_counterfactual_policy(
+                                        h, z_t, sc_t, iv_t, cand_actions, met_roll, n_samples=8
+                                    )
+                                    best_act = min(pols.items(), key=lambda kv: kv[1]["score"])[0]
+                                    if best_act in ("sector_a", "sector_b"):
+                                        chosen_spec = spec_a if best_act == "sector_a" else spec_b
+                                        sim.schedule_intervention(
+                                            HABInterventionSpec(
+                                                name=f"{strat}_{best_act}", mode="targeted_pre_surfacing",
+                                                skimmer=chosen_spec.skimmer, boom_mask=chosen_spec.boom_mask,
+                                                diversion=chosen_spec.diversion, issued_hour=sim.hour_idx, lead_time_hours=2,
+                                            )
+                                        )
+                                        deployed = True
+                                        if regime == "false_alarm":
+                                            false_dispatch = 1
+                                else:
+                                    dl_bytes_tot += 64
+                                h, prev_mu_p, prev_lv_p = model.transition(h, z_t, s16, act_cur, met_t)
+
+                    if strat in ("Static-Corridor-Defense", "Blind-Lakewide-Shutdown") and regime == "false_alarm":
+                        false_dispatch = 1
+
+                    m = sim.get_metrics()
+                    accum[strat].append(
+                        {
+                            "regime": regime,
+                            "net_prot": float(m["net_intake_protection_pct"]),
+                            "loss": float(m["intake_crisis_loss_pct"]),
+                            "eco": float(m["eco_shutdown_cost_pct"]),
+                            "wake_pct": round(wakeups / 16.0 * 100.0, 2),
+                            "dl_kb": round(dl_bytes_tot / 1024.0, 2),
+                            "probes_used": probes_used,
+                            "false_dispatch": false_dispatch,
+                            "bio_alerts": bio_alerts,
+                        }
+                    )
+
+    summary: Dict[str, Any] = {}
     for s, rows in accum.items():
+        fa_rows = [r for r in rows if r["regime"] == "false_alarm"]
+        tc_rows = [r for r in rows if r["regime"] == "true_crisis"]
+        oa_rows = [r for r in rows if r["regime"] == "off_axis"]
         summary[s] = {
             "net_protection_mean": round(float(np.mean([r["net_prot"] for r in rows])), 2),
             "net_protection_std": round(float(np.std([r["net_prot"] for r in rows])), 2),
+            "true_crisis_net_prot": round(float(np.mean([r["net_prot"] for r in tc_rows])), 2),
+            "false_alarm_net_prot": round(float(np.mean([r["net_prot"] for r in fa_rows])), 2),
+            "off_axis_net_prot": round(float(np.mean([r["net_prot"] for r in oa_rows])), 2),
             "intake_loss_mean": round(float(np.mean([r["loss"] for r in rows])), 2),
             "eco_cost_mean": round(float(np.mean([r["eco"] for r in rows])), 2),
+            "mean_probes_used": round(float(np.mean([r["probes_used"] for r in rows])), 2),
+            "false_dispatch_rate_pct": round(float(np.mean([r["false_dispatch"] for r in fa_rows])) * 100.0, 1),
+            "biofouling_alerts_caught": int(sum(r["bio_alerts"] for r in rows)),
             "wake_duty_pct": round(float(np.mean([r["wake_pct"] for r in rows])), 2),
             "downlink_kb": round(float(np.mean([r["dl_kb"] for r in rows])), 2),
         }

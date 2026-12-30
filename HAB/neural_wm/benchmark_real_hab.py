@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timedelta
 import json
 import math
 import os
@@ -596,7 +597,12 @@ def evaluate_active_sensing_real(
                             score = voi_map
                         probe_m, _ = select_top_k_probes(score, avail, k=k_budget, min_sep_cells=6)
                         probe_v = surf_gt[:, -1] * probe_m
-                        mu_cur, lv_cur = model.assimilate_sparse_probes(mu_cur, lv_cur, static_ctx, s16, probe_v, probe_m)
+                        _, sc_prior, bc_prior, _ = model.probe(h, mu_cur, static_ctx, s32, obs_fai=None, cloud_mask=None)
+                        prior_col = torch.clamp(0.55 * torch.sigmoid(sc_prior) + 0.65 * torch.sigmoid(bc_prior), 0.0, 1.0)
+                        prior_std = torch.clamp(model.compute_uncertainty_map(lv_cur, size=(64, 64)), 0.05, 0.40)
+                        mu_cur, lv_cur, _ = model.assimilate_sparse_probes(
+                            mu_cur, lv_cur, static_ctx, s16, probe_v, probe_m, prior_col, prior_std
+                        )
 
                     _, sc_log, _, _ = model.probe(h, mu_cur, static_ctx, s32, obs_fai=None, cloud_mask=None)
                     pred_c = torch.sigmoid(sc_log)[:, 0]
@@ -621,26 +627,49 @@ def evaluate_noaa_insitu_subsurface(
     noaa_npz_path: Optional[str],
     device: torch.device,
 ) -> Dict[str, Any]:
-    """Cross-check SatHAB-WM hidden subsurface predictions against real NOAA GLERL Lake Erie station measurements."""
+    """Date-matched (+/-1 day) & station-coordinate evaluation against real NOAA GLERL Lake Erie measurements."""
     if not noaa_npz_path or not Path(noaa_npz_path).exists():
         return {"status": "skipped_no_noaa_npz"}
     noaa = np.load(noaa_npz_path, allow_pickle=False)
-    # Match available station pixels from noaa_erie_insitu_aligned.npz
-    p_vals = noaa["probe_vals"]  # (D, 1, 64, 64)
-    p_mask = noaa["probe_mask"]
-    mean_station_map = np.zeros((64, 64), dtype=np.float32)
-    cnt = np.sum(p_mask[:, 0], axis=0)
-    nz = cnt > 0
-    if not np.any(nz):
-        return {"status": "skipped_empty_station_mask"}
-    mean_station_map[nz] = np.sum(p_vals[:, 0], axis=0)[nz] / cnt[nz]
+    if "dates" not in noaa:
+        return {"status": "skipped_missing_dates_in_noaa_npz"}
 
-    report: Dict[str, Any] = {"num_stations_cells": int(np.sum(nz))}
+    n_dates = [str(d) for d in noaa["dates"]]
+    p_vals = noaa["probe_vals"]
+    p_mc = noaa["probe_mc"] if "probe_mc" in noaa else np.zeros_like(p_vals)
+    p_mask = noaa["probe_mask"]
+
+    # Map date -> list of (r, c, val, mc) station observations
+    obs_by_date: Dict[str, List[Tuple[int, int, float, float]]] = {}
+    for di, d_str in enumerate(n_dates):
+        rcs = np.argwhere(p_mask[di, 0] > 0.5)
+        if len(rcs) == 0:
+            continue
+        obs_by_date[d_str] = [
+            (int(r), int(c), float(p_vals[di, 0, r, c]), float(p_mc[di, 0, r, c])) for r, c in rcs
+        ]
+
+    def _match_obs(t_date: str) -> List[Tuple[int, int, float, float]]:
+        if not t_date:
+            return []
+        if t_date in obs_by_date:
+            return obs_by_date[t_date]
+        try:
+            dt = datetime.strptime(t_date, "%Y-%m-%d")
+        except ValueError:
+            return []
+        for off in (-1, 1):
+            cand = (dt + timedelta(days=off)).strftime("%Y-%m-%d")
+            if cand in obs_by_date:
+                return obs_by_date[cand]
+        return []
+
+    report: Dict[str, Any] = {"alignment": "date_pm1_day_and_station_pixel"}
     for name, m in models_dict.items():
         if m is None:
             continue
         m.eval()
-        preds, refs = [], []
+        preds, refs, mcs, blind_flags = [], [], [], []
         with torch.no_grad():
             for batch in ood_loader:
                 sc = batch["static_ctx"].to(device)
@@ -649,26 +678,115 @@ def evaluate_noaa_insitu_subsurface(
                 c_in = batch["cloud_mask"].to(device)
                 met = batch["met_vec"].to(device)
                 act = batch["action"].to(device)
+                t_dates = batch.get("target_date", [""] * sc.shape[0])
+
                 if isinstance(m, SatHABJEPAWorldModel):
                     out = m.forward_sequence(sc, f_in, w_in, c_in, act, met, deterministic=True, overshoot_steps=0)
                     sub_p = torch.sigmoid(out["sub_conc_logits"][:, -1, 0]).cpu().numpy()
                 else:
                     out = m.forward_sequence(sc, f_in, w_in, c_in, met)
                     sub_p = torch.sigmoid(out["surf_conc_logits"][:, -1, 0]).cpu().numpy()
+
+                ws_np = (met[:, -1, 0].cpu().numpy() * 12.0)
+                cl_np = c_in[:, -1, 0].cpu().numpy()
                 for bi in range(sub_p.shape[0]):
-                    preds.append(float(np.mean(sub_p[bi][nz])))
-                    refs.append(float(np.mean(mean_station_map[nz])))
-        if len(preds) >= 4 and np.std(preds) > 1e-6:
-            r_val, p_val = pearsonr(preds, refs)
-            s_val, sp_val = spearmanr(preds, refs)
-            report[name] = {
-                "pearson_r": round(float(r_val), 4) if np.isfinite(r_val) else 0.0,
-                "spearman_rho": round(float(s_val), 4) if np.isfinite(s_val) else 0.0,
-                "mean_pred": round(float(np.mean(preds)), 4),
-            }
-        else:
-            report[name] = {"pearson_r": 0.0, "spearman_rho": 0.0, "mean_pred": round(float(np.mean(preds)) if preds else 0.0, 4)}
+                    td = str(t_dates[bi]) if bi < len(t_dates) else ""
+                    matched = _match_obs(td)
+                    for r, c, val, mc_val in matched:
+                        preds.append(float(sub_p[bi, r, c]))
+                        refs.append(val)
+                        mcs.append(mc_val)
+                        blind_flags.append(bool(ws_np[bi] > 4.0 or cl_np[bi, r, c] > 0.5))
+
+        if len(preds) < 5 or np.std(preds) < 1e-6 or np.std(refs) < 1e-6:
+            report[name] = {"status": "insufficient_date_matches", "matched_obs": len(preds)}
+            continue
+
+        r_val, _ = pearsonr(preds, refs)
+        s_val, _ = spearmanr(preds, refs)
+        mae_val = float(np.mean(np.abs(np.array(preds) - np.array(refs))))
+        entry_m: Dict[str, Any] = {
+            "matched_obs": len(preds),
+            "pearson_r": round(float(r_val), 4) if np.isfinite(r_val) else 0.0,
+            "spearman_rho": round(float(s_val), 4) if np.isfinite(s_val) else 0.0,
+            "mae": round(mae_val, 4),
+        }
+        # Windy or cloudy subset (true optical blindness check)
+        b_idx = [i for i, fl in enumerate(blind_flags) if fl]
+        if len(b_idx) >= 5 and np.std([preds[i] for i in b_idx]) > 1e-6 and np.std([refs[i] for i in b_idx]) > 1e-6:
+            rb, _ = pearsonr([preds[i] for i in b_idx], [refs[i] for i in b_idx])
+            sb, _ = spearmanr([preds[i] for i in b_idx], [refs[i] for i in b_idx])
+            entry_m["blind_subset_obs"] = len(b_idx)
+            entry_m["blind_pearson_r"] = round(float(rb), 4) if np.isfinite(rb) else 0.0
+            entry_m["blind_spearman_rho"] = round(float(sb), 4) if np.isfinite(sb) else 0.0
+        report[name] = entry_m
     return report
+
+
+def evaluate_multi_horizon(
+    model_name: str,
+    model: Optional[nn.Module],
+    loader: DataLoader,
+    device: torch.device,
+    horizons: Tuple[int, ...] = (1, 2, 3),
+    bloom_thresh: float = 0.14,
+) -> Dict[str, Dict[str, float]]:
+    """Evaluate t+1 / t+2 / t+3 multi-day forecasting by blinding the last h frames equally for all models."""
+    if model is not None:
+        model.eval()
+    out_h: Dict[str, Dict[str, float]] = {}
+    for h_days in horizons:
+        sq_errs, w_sq_errs, w_sums, tp_tot, fp_tot, fn_tot = [], [], [], 0.0, 0.0, 0.0
+        with torch.no_grad():
+            for batch in loader:
+                sc = batch["static_ctx"].to(device)
+                iv = batch["intake_value"].to(device)
+                obs_f = batch["obs_fai"].clone().to(device)
+                obs_w = batch["obs_wst"].clone().to(device)
+                cl_m = batch["cloud_mask"].clone().to(device)
+                met = batch["met_vec"].to(device)
+                act = batch["action"].to(device)
+                s_gt = batch["surf_gt"].to(device)
+                orig_cl = batch["cloud_mask"].to(device)
+
+                h_eff = min(h_days, obs_f.shape[1] - 1)
+                obs_f[:, -h_eff:] = 0.0
+                obs_w[:, -h_eff:] = 0.0
+                cl_m[:, -h_eff:] = 1.0
+
+                if model_name == "Persistence":
+                    last_c = torch.zeros_like(obs_f[:, 0])
+                    for ti in range(obs_f.shape[1] - h_eff):
+                        vis = 1.0 - cl_m[:, ti]
+                        last_c = vis * obs_f[:, ti] + (1.0 - vis) * last_c
+                    cp = last_c
+                    pp = torch.clamp(last_c / max(1e-4, bloom_thresh * 2.0), 0.0, 1.0)
+                elif isinstance(model, SatHABJEPAWorldModel):
+                    res = model.forward_sequence(sc, obs_f, obs_w, cl_m, act, met, deterministic=True, overshoot_steps=0)
+                    pp = torch.sigmoid(res["surf_logits"][:, -1])
+                    cp = torch.sigmoid(res["surf_conc_logits"][:, -1])
+                else:
+                    assert model is not None
+                    res = model.forward_sequence(sc, obs_f, obs_w, cl_m, met)
+                    pp = torch.sigmoid(res["surf_logits"][:, -1])
+                    cp = torch.sigmoid(res["surf_conc_logits"][:, -1])
+
+                eval_m = (sc[:, 0] > 0.5) & (orig_cl[:, -1, 0] < 0.5)
+                if bool(eval_m.any()):
+                    yt = (s_gt[:, -1, 0] > bloom_thresh).float()[eval_m]
+                    pb = (pp[:, 0] >= 0.5).float()[eval_m]
+                    tp_tot += float((pb * yt).sum().item())
+                    fp_tot += float((pb * (1.0 - yt)).sum().item())
+                    fn_tot += float(((1.0 - pb) * yt).sum().item())
+                    diff2 = (cp[:, 0] - s_gt[:, -1, 0]) ** 2
+                    sq_errs.append(float(diff2[eval_m].mean().item()))
+                    w_sq_errs.append(float((diff2 * iv)[eval_m].sum().item()))
+                    w_sums.append(float(iv[eval_m].sum().item()))
+        f1_h = (2.0 * tp_tot) / max(1e-6, 2.0 * tp_tot + fp_tot + fn_tot)
+        rmse_h = math.sqrt(float(np.mean(sq_errs))) if sq_errs else 0.0
+        irmse_h = math.sqrt(sum(w_sq_errs) / max(1e-8, sum(w_sums))) if w_sums else 0.0
+        out_h[f"t+{h_days}"] = {"f1": round(f1_h, 4), "rmse": round(rmse_h, 4), "intake_rmse": round(irmse_h, 4)}
+    return out_h
 
 
 def export_onnx_and_check_retention(
@@ -790,7 +908,7 @@ def train_and_eval_one(
                         out = model.forward_sequence(
                             sc, f_aug, w_aug, c_aug, act, met, overshoot_steps=2, probe_vals_seq=p_vals, probe_mask_seq=p_mask
                         )
-                        loss, _ = hab_loss(out, s_gt, b_gt, c_in, sc[:, 0:1], has_sub)
+                        loss, _ = hab_loss(out, s_gt, b_gt, c_in, sc[:, 0:1], has_sub, met_seq=met)
                     else:
                         out = model.forward_sequence(sc, f_aug, w_aug, c_aug, met)
                         loss = compute_baseline_loss(out, s_gt, c_in, sc[:, 0:1])
@@ -825,6 +943,7 @@ def train_and_eval_one(
         "test_heavy_cloud": evaluate_regime(model_name, model, test_loader, device, extra_cloud_rate=0.65),
         "test_wind_drop": evaluate_regime(model_name, model, wind_drop_loader, device) if wind_drop_loader else {},
         "ood_erie": evaluate_regime(model_name, model, ood_loader, device) if ood_loader else {},
+        "multi_horizon": evaluate_multi_horizon(model_name, model, test_loader, device),
     }
     _atomic_json_save(rep, done_json)
     return rep, model
