@@ -847,8 +847,11 @@ def export_onnx_and_check_retention(
         torch.rand(1, 7),
         torch.tensor([1.0]),
     )
+    import inspect
+
     fp32_path = out_dir / "sathab_wm_fp32.onnx"
     int8_path = out_dir / "sathab_wm_int8.onnx"
+    export_kw = {"dynamo": False} if "dynamo" in inspect.signature(torch.onnx.export).parameters else {}
     torch.onnx.export(
         wrapper,
         dummy,
@@ -856,6 +859,7 @@ def export_onnx_and_check_retention(
         opset_version=17,
         input_names=["h_prev", "mu_prior_prev", "logvar_prior_prev", "static_ctx", "obs_fai", "obs_wst", "cloud_mask", "action_eff", "met_vec", "has_prior"],
         output_names=["h_next", "mu_p_next", "lv_p_next", "surf_prob", "surf_conc", "sub_conc", "surprise"],
+        **export_kw,
     )
     res: Dict[str, Any] = {"fp32_mb": round(fp32_path.stat().st_size / (1024.0 * 1024.0), 3)}
     try:
