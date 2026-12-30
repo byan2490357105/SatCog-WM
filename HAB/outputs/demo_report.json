@@ -65,7 +65,7 @@
       "total_frames": 16,
       "sys2_wakeups": 1,
       "sys2_duty_cycle_pct": 6.2,
-      "avg_sys1_ms": 4.82,
+      "avg_sys1_ms": 5.65,
       "avg_power_w": 7.25,
       "raw_stream_mb": 288.0,
       "tactical_downlink_kb": 1.64,

@@ -1,0 +1,333 @@
+"""NOAA GLERL / NCEI Western Lake Erie In-Situ HAB Buoy & Grab-Sample Ingestor.
+
+Provides real-world subsurface/near-surface validation ground truth (Phycocyanin, Chlorophyll-a,
+Particulate Microcystin) for:
+  1. Verifying SatHAB-WM hidden subsurface biomass B_sub during windy/cloudy satellite blindness.
+  2. Evaluating real-world sparse point-to-field assimilation across fixed stations (WE2, WE4, WE6, WE8, etc.).
+
+Supports:
+  - Direct ingestion of local NOAA CSVs (`--local-csv-dir`),
+  - Automatic HTTP discovery from NOAA NCEI Accession archives (DOI: 10.25921/11da-3x54),
+  - Built-in `--self-test` mode generating a temporary synthetic NOAA-schema CSV for zero-network verification.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import tempfile
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+
+try:
+    import requests
+except ImportError:  # pragma: no cover
+    requests = None
+
+from build_real_hab_dataset import GRID_SIZE, LAKE_CONFIGS, make_canonical_grid
+
+# Public NOAA NCEI Accession URLs for GLERL/CIGLR Western Lake Erie HAB Monitoring (DOI: 10.25921/11da-3x54)
+NCEI_ACCESSION_URLS = [
+    "https://www.ncei.noaa.gov/data/oceans/ncei/archive/data/0254720/",
+    "https://www.ncei.noaa.gov/data/oceans/ncei/archive/data/0209116/",
+    "https://www.ncei.noaa.gov/data/oceans/ncei/archive/data/0187718/",
+]
+
+
+def _parse_float(val: Any) -> float:
+    if val is None:
+        return float("nan")
+    s = str(val).strip()
+    if not s or s.lower() in {"na", "nan", "nd", "bdl", "null", "none", "-999", "-9999"}:
+        return float("nan")
+    s = s.lstrip("<>").strip()
+    try:
+        return float(s)
+    except ValueError:
+        return float("nan")
+
+
+def _parse_date(val: Any) -> Optional[str]:
+    if val is None:
+        return None
+    s = str(val).strip().split(" ")[0].split("T")[0]
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%Y/%m/%d", "%m-%d-%Y"):
+        try:
+            return datetime.strptime(s, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return None
+
+
+def _find_col(headers: List[str], patterns: List[str]) -> Optional[str]:
+    norm = {h: re.sub(r"[^a-z0-9]+", "_", h.lower()).strip("_") for h in headers}
+    for pat in patterns:
+        for h, nh in norm.items():
+            if pat in nh:
+                return h
+    return None
+
+
+def _discover_ncei_csv_links(timeout: int = 20) -> List[str]:
+    if requests is None:
+        return []
+    links: List[str] = []
+    for base in NCEI_ACCESSION_URLS:
+        try:
+            r = requests.get(base, timeout=timeout)
+            if r.status_code != 200:
+                continue
+            for m in re.findall(r'href=["\']([^"\']+\.csv)["\']', r.text, flags=re.IGNORECASE):
+                url = m if m.startswith("http") else (base.rstrip("/") + "/" + m.lstrip("/"))
+                if url not in links:
+                    links.append(url)
+        except Exception:
+            continue
+    return links
+
+
+def parse_noaa_erie_csvs(csv_paths: List[Path]) -> Dict[str, Any]:
+    """Parse one or more NOAA GLERL Lake Erie CSVs into canonical daily gridded probe tensors."""
+    cfg = LAKE_CONFIGS["erie_west"]
+    dst_lat, dst_lon = make_canonical_grid(cfg, GRID_SIZE)
+    min_lon, min_lat, max_lon, max_lat = cfg.bbox
+
+    records: List[Dict[str, Any]] = []
+    for p in csv_paths:
+        with open(p, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
+            reader = csv.DictReader(f)
+            if not reader.fieldnames:
+                continue
+            hdr = list(reader.fieldnames)
+            c_date = _find_col(hdr, ["date", "sample_date", "utc_date"])
+            c_sta = _find_col(hdr, ["station", "site"])
+            c_lat = _find_col(hdr, ["lat"])
+            c_lon = _find_col(hdr, ["lon"])
+            c_phy = _find_col(hdr, ["phycocyanin", "extracted_pc", "pc_ug"])
+            c_chl = _find_col(hdr, ["chlorophyll", "extracted_chl", "chl_a"])
+            c_mc = _find_col(hdr, ["microcystin", "particulate_mc", "mc_ug"])
+            c_temp = _find_col(hdr, ["temp"])
+            if not all([c_date, c_lat, c_lon]) or not any([c_phy, c_chl, c_mc]):
+                continue
+
+            for row in reader:
+                d_str = _parse_date(row.get(c_date))
+                lat = _parse_float(row.get(c_lat))
+                lon = _parse_float(row.get(c_lon))
+                if d_str is None or not np.isfinite(lat) or not np.isfinite(lon):
+                    continue
+                if lon > 0:
+                    lon = -lon  # guard missing minus sign on western hemisphere lon
+                if not (min_lat - 0.1 <= lat <= max_lat + 0.1 and min_lon - 0.1 <= lon <= max_lon + 0.1):
+                    continue
+                phy = _parse_float(row.get(c_phy)) if c_phy else float("nan")
+                chl = _parse_float(row.get(c_chl)) if c_chl else float("nan")
+                mc = _parse_float(row.get(c_mc)) if c_mc else float("nan")
+                if not any(np.isfinite(x) for x in (phy, chl, mc)):
+                    continue
+                records.append(
+                    {
+                        "date": d_str,
+                        "station": str(row.get(c_sta, "UNK")).strip() if c_sta else "UNK",
+                        "lat": lat,
+                        "lon": lon,
+                        "phycocyanin": phy,
+                        "chlorophyll_a": chl,
+                        "microcystin": mc,
+                        "temp_c": _parse_float(row.get(c_temp)) if c_temp else float("nan"),
+                    }
+                )
+
+    if not records:
+        raise RuntimeError("No valid Western Lake Erie station records parsed from supplied CSVs.")
+
+    dates = sorted({r["date"] for r in records})
+    d_to_i = {d: i for i, d in enumerate(dates)}
+    n_d = len(dates)
+
+    probe_phy = np.zeros((n_d, 1, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+    probe_chl = np.zeros((n_d, 1, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+    probe_mc = np.zeros((n_d, 1, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+    probe_mask = np.zeros((n_d, 1, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+    counts = np.zeros((n_d, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+
+    # Normalize biological concentrations robustly using 95th percentile (fallback physical caps)
+    phy_vals = np.array([r["phycocyanin"] for r in records if np.isfinite(r["phycocyanin"])], dtype=np.float64)
+    chl_vals = np.array([r["chlorophyll_a"] for r in records if np.isfinite(r["chlorophyll_a"])], dtype=np.float64)
+    mc_vals = np.array([r["microcystin"] for r in records if np.isfinite(r["microcystin"])], dtype=np.float64)
+
+    phy_scale = float(np.percentile(phy_vals, 95)) if phy_vals.size >= 5 else 25.0
+    chl_scale = float(np.percentile(chl_vals, 95)) if chl_vals.size >= 5 else 60.0
+    mc_scale = float(np.percentile(mc_vals, 95)) if mc_vals.size >= 5 else 10.0
+    phy_scale = max(5.0, phy_scale)
+    chl_scale = max(10.0, chl_scale)
+    mc_scale = max(2.0, mc_scale)
+
+    lat_vec = dst_lat[:, 0]
+    lon_vec = dst_lon[0, :]
+    station_set = sorted({r["station"] for r in records})
+
+    for r in records:
+        di = d_to_i[r["date"]]
+        ri = int(np.argmin(np.abs(lat_vec - r["lat"])))
+        ci = int(np.argmin(np.abs(lon_vec - r["lon"])))
+        counts[di, ri, ci] += 1.0
+        probe_mask[di, 0, ri, ci] = 1.0
+        if np.isfinite(r["phycocyanin"]):
+            probe_phy[di, 0, ri, ci] += float(np.clip(r["phycocyanin"] / phy_scale, 0.0, 1.0))
+        if np.isfinite(r["chlorophyll_a"]):
+            probe_chl[di, 0, ri, ci] += float(np.clip(r["chlorophyll_a"] / chl_scale, 0.0, 1.0))
+        if np.isfinite(r["microcystin"]):
+            probe_mc[di, 0, ri, ci] += float(np.clip(r["microcystin"] / mc_scale, 0.0, 1.0))
+
+    nz = counts > 0
+    probe_phy[:, 0][nz] /= counts[nz]
+    probe_chl[:, 0][nz] /= counts[nz]
+    probe_mc[:, 0][nz] /= counts[nz]
+
+    # Unified cyano subsurface proxy: prefer phycocyanin, fallback to chlorophyll-a
+    probe_vals = np.where(probe_phy > 0, probe_phy, probe_chl).astype(np.float32)
+
+    return {
+        "dates": np.array(dates),
+        "probe_vals": probe_vals,
+        "probe_phy": probe_phy,
+        "probe_chl": probe_chl,
+        "probe_mc": probe_mc,
+        "probe_mask": probe_mask,
+        "num_records": len(records),
+        "stations": station_set,
+        "scales": {"phycocyanin": phy_scale, "chlorophyll_a": chl_scale, "microcystin": mc_scale},
+    }
+
+
+def ingest_noaa_erie_buoys(
+    out_dir: str,
+    local_csv_dir: Optional[str] = None,
+    erie_raw_cache_dir: Optional[str] = None,
+) -> Path:
+    """Ingest NOAA GLERL Lake Erie CSVs and align with satellite cache dates when available."""
+    out_root = Path(out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    csv_paths: List[Path] = []
+    tmp_dl: Optional[Path] = None
+
+    try:
+        if local_csv_dir and Path(local_csv_dir).is_dir():
+            csv_paths = sorted(Path(local_csv_dir).rglob("*.csv"))
+        else:
+            links = _discover_ncei_csv_links()
+            if links and requests is not None:
+                tmp_dl = Path(tempfile.mkdtemp(prefix="noaa_erie_"))
+                for idx, url in enumerate(links[:12]):
+                    try:
+                        r = requests.get(url, timeout=60)
+                        if r.status_code == 200 and len(r.content) > 256:
+                            p = tmp_dl / f"ncei_{idx}.csv"
+                            p.write_bytes(r.content)
+                            csv_paths.append(p)
+                    except Exception:
+                        continue
+
+        if not csv_paths:
+            raise RuntimeError(
+                "No NOAA Erie CSVs found locally or via NCEI HTTP discovery. "
+                "Supply --local-csv-dir downloaded from https://doi.org/10.25921/11da-3x54"
+            )
+
+        parsed = parse_noaa_erie_csvs(csv_paths)
+        aligned_info: Dict[str, Any] = {"matched_satellite_days": 0}
+
+        # Align onto erie_west_YYYY.npz date stacks if raw_cache exists
+        if erie_raw_cache_dir and Path(erie_raw_cache_dir).is_dir():
+            buoy_date_idx = {str(d): i for i, d in enumerate(parsed["dates"])}
+            matched_days = 0
+            for npz_p in sorted(Path(erie_raw_cache_dir).glob("erie_west_*.npz")):
+                d = np.load(npz_p, allow_pickle=False)
+                sat_dates = [str(x) for x in d["dates"]]
+                for sd in sat_dates:
+                    if sd in buoy_date_idx:
+                        matched_days += 1
+            aligned_info["matched_satellite_days"] = matched_days
+
+        out_npz = out_root / "noaa_erie_insitu_aligned.npz"
+        np.savez_compressed(
+            out_npz,
+            dates=parsed["dates"],
+            probe_vals=parsed["probe_vals"],
+            probe_phy=parsed["probe_phy"],
+            probe_chl=parsed["probe_chl"],
+            probe_mc=parsed["probe_mc"],
+            probe_mask=parsed["probe_mask"],
+        )
+        audit = {
+            "source": "NOAA GLERL/CIGLR Western Lake Erie HAB Monitoring (DOI: 10.25921/11da-3x54)",
+            "num_records": parsed["num_records"],
+            "num_unique_dates": int(len(parsed["dates"])),
+            "stations": parsed["stations"],
+            "scales_ug_per_L": parsed["scales"],
+            **aligned_info,
+            "out_npz": str(out_npz),
+        }
+        (out_root / "noaa_erie_buoy_audit.json").write_text(json.dumps(audit, indent=2), encoding="utf-8")
+        print(f"NOAA Erie In-Situ Ingested: {parsed['num_records']} records, {len(parsed['dates'])} dates -> {out_npz}")
+        return out_npz
+    finally:
+        if tmp_dl is not None:
+            shutil.rmtree(tmp_dl, ignore_errors=True)
+
+
+def run_self_test() -> None:
+    """Zero-network self-test verifying CSV parsing, grid mapping, and NPZ output."""
+    tmp_dir = Path(tempfile.mkdtemp(prefix="noaa_selftest_"))
+    try:
+        csv_dir = tmp_dir / "csvs"
+        out_dir = tmp_dir / "out"
+        csv_dir.mkdir(parents=True, exist_ok=True)
+        sample_csv = csv_dir / "glerl_hab_sample.csv"
+        sample_csv.write_text(
+            "Date,Station,Lat_DegN,Lon_DegW,Extracted_Phycocyanin_ug_L,Extracted_Chl_a_ug_L,Particulate_Microcystin_ug_L,Temp_C\n"
+            "2023-07-15,WE2,41.762,-83.330,18.4,42.1,3.2,24.5\n"
+            "2023-07-15,WE4,41.827,-83.193,9.2,26.0,1.4,24.1\n"
+            "2023-07-18,WE6,41.705,-83.385,31.0,68.5,6.8,25.8\n"
+            "2023-07-18,WE8,41.834,-83.364,14.5,33.0,2.1,25.2\n",
+            encoding="utf-8",
+        )
+        out_npz = ingest_noaa_erie_buoys(str(out_dir), local_csv_dir=str(csv_dir))
+        data = np.load(out_npz, allow_pickle=False)
+        assert data["probe_vals"].shape == (2, 1, 64, 64)
+        assert int(data["probe_mask"].sum()) == 4
+        assert float(data["probe_phy"].max()) > 0.0
+        assert float(data["probe_mc"].max()) > 0.0
+        print("NOAA Erie Buoy Ingestor --self-test PASSED (4 station records -> (2, 1, 64, 64)).")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Ingest NOAA GLERL Western Lake Erie in-situ HAB station CSVs")
+    p.add_argument("--out-dir", type=str, default="./sathab_realts_v1")
+    p.add_argument("--local-csv-dir", type=str, default="")
+    p.add_argument("--erie-raw-cache-dir", type=str, default="")
+    p.add_argument("--self-test", action="store_true")
+    args = p.parse_args()
+
+    if args.self_test:
+        run_self_test()
+        return
+    ingest_noaa_erie_buoys(
+        out_dir=args.out_dir,
+        local_csv_dir=args.local_csv_dir or None,
+        erie_raw_cache_dir=args.erie_raw_cache_dir or None,
+    )
+
+
+if __name__ == "__main__":
+    main()

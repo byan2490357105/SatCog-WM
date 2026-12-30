@@ -1,0 +1,43 @@
+{
+  "suite": "SatHAB-WM Continuous Two-Layer Hydro-Buoyancy PDE Verification",
+  "passed_count": 4,
+  "total_laws": 4,
+  "all_passed": true,
+  "laws": {
+    "law1": {
+      "name": "Law 1: Wind-Mixing Mass Conservation & Optical Blindness",
+      "passed": true,
+      "surface_depletion_pct": 99.38,
+      "mass_rel_err_pct": 0.0
+    },
+    "law2": {
+      "name": "Law 2: Calm Buoyancy Surfacing Kinetics & Q10 Thermal Acceleration",
+      "passed": true,
+      "rmse_20c_pct": 0.0,
+      "rmse_30c_pct": 0.0,
+      "t50_20c_hr": 4.503,
+      "t50_30c_hr": 2.27,
+      "q10_accel_ratio": 1.983
+    },
+    "law3": {
+      "name": "Law 3: Wind-Driven Drift Ratio (2.5% W10) & Vertical Shear Lag",
+      "passed": true,
+      "drift_ratio_pct_of_w10": 2.498,
+      "target_ratio_pct_of_w10": 2.5,
+      "rel_err_pct": 0.097,
+      "subsurface_lag_ratio": 0.32
+    },
+    "law4": {
+      "name": "Law 4: Intervention Monotonicity & Mass Non-Creation (Taihu 96h)",
+      "passed": true,
+      "non_negative": true,
+      "ctrl_peak_intake": 1.2276,
+      "trt_peak_intake": 0.2284,
+      "ctrl_cum_intake": 71.4852,
+      "trt_cum_intake": 8.5027,
+      "intake_exposure_reduction_pct": 88.11,
+      "ctrl_net_prot_pct": 15.0,
+      "trt_net_prot_pct": 37.12
+    }
+  }
+}
