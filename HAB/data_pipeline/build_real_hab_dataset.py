@@ -634,9 +634,10 @@ def _extract_s2_day_item(
     sas_mgr: Optional[_SasTokenManager] = None,
     collection: str = "sentinel-2-l2a",
 ) -> Tuple[Optional[Dict[str, np.ndarray]], Optional[np.ndarray], Optional[np.ndarray], Dict[str, str]]:
-    """Compute exact Hu (2009) FAI from Sentinel-2 L2A COGs (B04, B08, B11) + SCL cloud/water mask."""
+    """Compute exact Hu (2009) FAI from Sentinel-2 L2A COGs via WarpedVRT overview reads + SCL-first skip."""
     import rasterio
-    from rasterio.warp import Resampling, reproject
+    from rasterio.vrt import WarpedVRT
+    from rasterio.warp import Resampling
 
     assets = item.assets
     k_b04 = _pick_asset(assets, ["B04", "red"])
@@ -651,23 +652,38 @@ def _extract_s2_day_item(
     min_lon, min_lat, max_lon, max_lat = cfg.bbox
     dst_transform = rasterio.transform.from_bounds(min_lon, min_lat, max_lon, max_lat, w, h)
 
+    env_opts = {
+        "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
+        "CPL_VSIL_CURL_ALLOWED_EXTENSIONS": ".tif,.tiff",
+        "GDAL_HTTP_MERGE_CONSECUTIVE_RANGES": "YES",
+        "GDAL_HTTP_MULTIPLEX": "YES",
+        "GDAL_HTTP_MAX_RETRY": "3",
+        "GDAL_HTTP_RETRY_DELAY": "1",
+        "VSI_CACHE": "TRUE",
+    }
+
     def _read_to_grid(href: str, is_mask: bool = False) -> np.ndarray:
         last_exc: Optional[Exception] = None
         for attempt in range(3):
             signed_href = sas_mgr.sign(href, collection) if sas_mgr is not None else href
-            dst = np.zeros((h, w), dtype=np.float32) if is_mask else np.full((h, w), np.nan, dtype=np.float32)
             try:
-                with rasterio.open(signed_href) as src:
-                    reproject(
-                        source=rasterio.band(src, 1),
-                        destination=dst,
-                        dst_transform=dst_transform,
-                        dst_crs="EPSG:4326",
-                        resampling=Resampling.nearest if is_mask else Resampling.bilinear,
-                        src_nodata=0 if src.nodata is None else src.nodata,
-                        dst_nodata=0.0 if is_mask else np.nan,
-                    )
-                return dst
+                with rasterio.Env(**env_opts):
+                    with rasterio.open(signed_href) as src:
+                        src_nd = 0 if src.nodata is None else src.nodata
+                        with WarpedVRT(
+                            src,
+                            crs="EPSG:4326",
+                            transform=dst_transform,
+                            width=w,
+                            height=h,
+                            resampling=Resampling.nearest if is_mask else Resampling.bilinear,
+                            src_nodata=src_nd,
+                            nodata=0,
+                        ) as vrt:
+                            arr = vrt.read(1).astype(np.float32)
+                if not is_mask:
+                    arr = np.where(arr <= 0.0, np.nan, arr)
+                return arr
             except Exception as exc:
                 last_exc = exc
                 if sas_mgr is not None and ("403" in str(exc) or "401" in str(exc)):
@@ -677,17 +693,27 @@ def _extract_s2_day_item(
         assert last_exc is not None
         raise last_exc
 
-    b04 = _read_to_grid(assets[k_b04].href) * 0.0001
-    b08 = _read_to_grid(assets[k_b08].href) * 0.0001
-    b11 = _read_to_grid(assets[k_b11].href) * 0.0001
+    # Read tiny 20m SCL overview FIRST; skip 10m B04/B08/B11 downloads on 100% clouded/nodata/land tiles
     scl = _read_to_grid(assets[k_scl].href, is_mask=True).astype(np.int32)
-
     # Sentinel-2 SCL: 6=Water, 4/5=Veg/Bare (land), 3/8/9/10/11=Shadow/Cloud/Cirrus/Snow
     # Note: Sen2Cor routinely classifies dense floating cyanobacteria scums over water as SCL=4 (Vegetation),
     # so is_land votes seasonal water_mask while SCL=4 is NOT masked as bad (true land is masked later by ~water_mask).
     is_land = np.isin(scl, [4, 5])
+    scl_bad = np.isin(scl, [0, 1, 2, 3, 5, 7, 8, 9, 10, 11])
+    if not np.any(~scl_bad):
+        nan_grid = np.full((h, w), np.nan, dtype=np.float32)
+        discovered["diag_inland_flag"] = "S2_SCL"
+        discovered["diag_finite_r665_pct"] = "0.0"
+        discovered["diag_land_pct"] = f"{float(np.mean(is_land) * 100.0):.1f}"
+        discovered["diag_clear_pct"] = "0.0"
+        return {"afai": nan_grid, "ci_cyano": nan_grid.copy(), "chl_nn": nan_grid.copy()}, is_land, np.ones((h, w), dtype=bool), discovered
+
+    b04 = _read_to_grid(assets[k_b04].href) * 0.0001
+    b08 = _read_to_grid(assets[k_b08].href) * 0.0001
+    b11 = _read_to_grid(assets[k_b11].href) * 0.0001
+
     invalid_refl = (~np.isfinite(b04)) | (~np.isfinite(b08)) | (~np.isfinite(b11))
-    is_bad = np.isin(scl, [0, 1, 2, 3, 5, 7, 8, 9, 10, 11]) | invalid_refl
+    is_bad = scl_bad | invalid_refl
 
     # Hu (2009) FAI: R_nir - [R_red + (R_swir - R_red) * (842 - 665) / (1610 - 665)]
     lam_factor = (842.0 - 665.0) / (1610.0 - 665.0)
