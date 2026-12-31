@@ -114,6 +114,9 @@ def rollout_open_loop_train(
     s32, s16 = model.encoder.encode_static(ctx)
     b_sz, t_len = a_seq.shape[:2]
     h = model.init_hidden(b_sz, ctx.device, spatial_size=ctx.shape[-1] // 4)
+    h32 = model.init_h32(b_sz, ctx.device, ctx.shape[-2] // 2, ctx.shape[-1] // 2)
+    hp_zero = torch.zeros(1, device=ctx.device, dtype=ctx.dtype)
+    hp_one = torch.ones(1, device=ctx.device, dtype=ctx.dtype)
     z = torch.zeros(b_sz, model.latent_ch, ctx.shape[-1] // 4, ctx.shape[-1] // 4, device=ctx.device)
     prev_mu_p, prev_lv_p = None, None
     burn_logit_mem = model.init_burn_logit(b_sz, ctx.device, ctx.shape[-2], ctx.shape[-1])
@@ -127,7 +130,10 @@ def rollout_open_loop_train(
             k_g = torch.sigmoid(model.kalman_gate(torch.cat([obs_vis, h], dim=1))) * obs_vis
             z = k_g * mu_q + (1.0 - k_g) * prev_mu_p
             prev_burn_prob = torch.sigmoid(burn_logit_mem)
-        _, raw_burn_l, _ = model.probe(h, z, ctx, s32, g_prefix[:, t], s_prefix[:, t], prev_burn_prob)
+        _, raw_burn_l, _, h32 = model.probe(
+            h, z, ctx, s32, g_prefix[:, t], s_prefix[:, t], prev_burn_prob,
+            h32_prev=h32, has_prior=(hp_zero if t == 0 else hp_one),
+        )
         if monotone_burned and t > 0:
             burn_logit_mem = burn_logit_mem + torch.nn.functional.softplus(raw_burn_l - burn_logit_mem)
         else:
@@ -138,8 +144,9 @@ def rollout_open_loop_train(
     for t in range(prefix_steps, t_len):
         h, mu_p, _ = model.transition(h, z, s16, a_seq[:, t], w_seq[:, t])
         z = mu_p
-        _, raw_burn_l, _ = model.probe(
-            h, z, ctx, s32, goes_obs=None, smoke_mask=None, prev_burn_prob=torch.sigmoid(burn_logit_mem)
+        _, raw_burn_l, _, h32 = model.probe(
+            h, z, ctx, s32, goes_obs=None, smoke_mask=None, prev_burn_prob=torch.sigmoid(burn_logit_mem),
+            h32_prev=h32, has_prior=hp_one,
         )
         burn_l = (burn_logit_mem + torch.nn.functional.softplus(raw_burn_l - burn_logit_mem)) if monotone_burned else raw_burn_l
         burn_logit_mem = burn_l
@@ -276,6 +283,7 @@ def export_causal_onnx(
         wind_vec[0, :3] = torch.tensor([0.85, 0.71, -0.70])
         has_prior = torch.tensor([1.0], dtype=torch.float32)
         burn_logit_prev = torch.full((1, 1, 64, 64), -6.0, dtype=torch.float32)
+        h32_prev = torch.zeros(1, model_cpu.h32_ch, 32, 32, dtype=torch.float32)
 
         fp32_path = out_dir / "satfire_wm_causal_fp32.onnx"
         export_kwargs: Dict[str, object] = {
@@ -290,6 +298,7 @@ def export_causal_onnx(
                 "wind_vec",
                 "has_prior",
                 "burn_logit_prev",
+                "h32_prev",
             ],
             "output_names": [
                 "h_next",
@@ -300,6 +309,7 @@ def export_causal_onnx(
                 "goes_pred",
                 "surprise",
                 "burn_logit_next",
+                "h32_next",
             ],
             "opset_version": 17,
         }
@@ -308,7 +318,7 @@ def export_causal_onnx(
 
         torch.onnx.export(
             wrapper,
-            (h_prev, mu_p, lv_p, static_ctx, goes_obs, smoke_mask, action_eff, wind_vec, has_prior, burn_logit_prev),
+            (h_prev, mu_p, lv_p, static_ctx, goes_obs, smoke_mask, action_eff, wind_vec, has_prior, burn_logit_prev, h32_prev),
             str(fp32_path),
             **export_kwargs,
         )
@@ -340,6 +350,7 @@ def export_causal_onnx(
             "wind_vec": wind_vec.numpy(),
             "has_prior": has_prior.numpy(),
             "burn_logit_prev": burn_logit_prev.numpy(),
+            "h32_prev": h32_prev.numpy(),
         }
         for _ in range(5):
             sess.run(None, feed)
@@ -390,6 +401,9 @@ def evaluate_counterfactual_ite(
         s32, s16 = model.encoder.encode_static(ctx)
         b_sz, t_len = g0.shape[:2]
         h = model.init_hidden(b_sz, device, spatial_size=ctx.shape[-1] // 4)
+        h32 = model.init_h32(b_sz, device, ctx.shape[-2] // 2, ctx.shape[-1] // 2)
+        hp_zero = torch.zeros(1, device=device, dtype=ctx.dtype)
+        hp_one = torch.ones(1, device=device, dtype=ctx.dtype)
         z = torch.zeros(b_sz, model.latent_ch, ctx.shape[-1] // 4, ctx.shape[-1] // 4, device=device)
         burn_logit_mem = model.init_burn_logit(b_sz, device, ctx.shape[-2], ctx.shape[-1])
         prev_mu_p, prev_lv_p = None, None
@@ -403,12 +417,15 @@ def evaluate_counterfactual_ite(
                 k_g = torch.sigmoid(model.kalman_gate(torch.cat([obs_vis, h], dim=1))) * obs_vis
                 z = k_g * mu_q + (1.0 - k_g) * prev_mu_p
                 prev_bp = torch.sigmoid(burn_logit_mem)
-            _, raw_bl, _ = model.probe(h, z, ctx, s32, g0[:, t], s0[:, t], prev_bp)
+            _, raw_bl, _, h32 = model.probe(
+                h, z, ctx, s32, g0[:, t], s0[:, t], prev_bp,
+                h32_prev=h32, has_prior=(hp_zero if t == 0 else hp_one),
+            )
             burn_logit_mem = (burn_logit_mem + torch.nn.functional.softplus(raw_bl - burn_logit_mem)) if (monotone_burned and t > 0) else raw_bl
             h, prev_mu_p, prev_lv_p = model.transition(h, z, s16, a0[:, t], w0[:, t])
 
-        r0 = model.imagine_rollout(h, z, ctx, a0[:, 2:], w0[:, 2:], deterministic=True, monotone_burned=monotone_burned, burn_logit_init=burn_logit_mem)
-        r1 = model.imagine_rollout(h, z, ctx, a1[:, 2:], w1[:, 2:], deterministic=True, monotone_burned=monotone_burned, burn_logit_init=burn_logit_mem)
+        r0 = model.imagine_rollout(h, z, ctx, a0[:, 2:], w0[:, 2:], deterministic=True, monotone_burned=monotone_burned, burn_logit_init=burn_logit_mem, h32_init=h32)
+        r1 = model.imagine_rollout(h, z, ctx, a1[:, 2:], w1[:, 2:], deterministic=True, monotone_burned=monotone_burned, burn_logit_init=burn_logit_mem, h32_init=h32)
         p_loss0 = (r0["burned_probs"][:, -1, 0] * wui_norm).sum(dim=(-2, -1)) * 100.0
         p_loss1 = (r1["burned_probs"][:, -1, 0] * wui_norm).sum(dim=(-2, -1)) * 100.0
         t_loss0 = (burn0[:, -1, 0] * wui_norm).sum(dim=(-2, -1)) * 100.0
@@ -460,6 +477,9 @@ def evaluate_placebo_causality(
         s32, s16 = model.encoder.encode_static(ctx)
         b_sz, t_len, _, hh, ww = a0.shape[0], g0.shape[1], 1, ctx.shape[-2], ctx.shape[-1]
         h = model.init_hidden(b_sz, device, spatial_size=ww // 4)
+        h32 = model.init_h32(b_sz, device, hh // 2, ww // 2)
+        hp_zero = torch.zeros(1, device=device, dtype=ctx.dtype)
+        hp_one = torch.ones(1, device=device, dtype=ctx.dtype)
         z = torch.zeros(b_sz, model.latent_ch, hh // 4, ww // 4, device=device)
         burn_logit_mem = model.init_burn_logit(b_sz, device, hh, ww)
         prev_mu_p = None
@@ -473,7 +493,10 @@ def evaluate_placebo_causality(
                 k_g = torch.sigmoid(model.kalman_gate(torch.cat([obs_vis, h], dim=1))) * obs_vis
                 z = k_g * mu_q + (1.0 - k_g) * prev_mu_p
                 prev_bp = torch.sigmoid(burn_logit_mem)
-            _, raw_bl, _ = model.probe(h, z, ctx, s32, g0[:, t], s0[:, t], prev_bp)
+            _, raw_bl, _, h32 = model.probe(
+                h, z, ctx, s32, g0[:, t], s0[:, t], prev_bp,
+                h32_prev=h32, has_prior=(hp_zero if t == 0 else hp_one),
+            )
             burn_logit_mem = (burn_logit_mem + torch.nn.functional.softplus(raw_bl - burn_logit_mem)) if t > 0 else raw_bl
             h, prev_mu_p, _ = model.transition(h, z, s16, a0[:, t], w0[:, t])
 
@@ -490,9 +513,9 @@ def evaluate_placebo_causality(
             a_placebo[bi, 2:, 0, best_c[0]:best_c[0]+4, best_c[1]:best_c[1]+14] = 1.0
             a_placebo[bi, 2:, 1, best_c[0]:best_c[0]+4, best_c[1]:best_c[1]+14] = 0.5
 
-        r_ctrl = model.imagine_rollout(h, z, ctx, a0[:, 2:], w0[:, 2:], deterministic=True, burn_logit_init=burn_logit_mem)
-        r_plac = model.imagine_rollout(h, z, ctx, a_placebo[:, 2:], w0[:, 2:], deterministic=True, burn_logit_init=burn_logit_mem)
-        r_tact = model.imagine_rollout(h, z, ctx, a1[:, 2:], w1[:, 2:], deterministic=True, burn_logit_init=burn_logit_mem)
+        r_ctrl = model.imagine_rollout(h, z, ctx, a0[:, 2:], w0[:, 2:], deterministic=True, burn_logit_init=burn_logit_mem, h32_init=h32)
+        r_plac = model.imagine_rollout(h, z, ctx, a_placebo[:, 2:], w0[:, 2:], deterministic=True, burn_logit_init=burn_logit_mem, h32_init=h32)
+        r_tact = model.imagine_rollout(h, z, ctx, a1[:, 2:], w1[:, 2:], deterministic=True, burn_logit_init=burn_logit_mem, h32_init=h32)
 
         l_ctrl = (r_ctrl["burned_probs"][:, -1, 0] * wui_norm).sum(dim=(-2, -1)) * 100.0
         l_plac = (r_plac["burned_probs"][:, -1, 0] * wui_norm).sum(dim=(-2, -1)) * 100.0
@@ -547,6 +570,9 @@ def run_neural_closed_loop_episode(
     wui_t = torch.from_numpy(terrain.wui_value.astype(np.float32))[None, ...].to(device)
     s32, s16 = model.encoder.encode_static(static_ctx)
     h = model.init_hidden(1, device, spatial_size=n // 4)
+    h32 = model.init_h32(1, device, n // 2, n // 2)
+    hp_zero = torch.zeros(1, device=device, dtype=static_ctx.dtype)
+    hp_one = torch.ones(1, device=device, dtype=static_ctx.dtype)
     burn_logit_mem = model.init_burn_logit(1, device, n, n)
     prev_mu_p, prev_lv_p = None, None
     est_wind = torch.tensor([[0.35, 0.71, -0.70]], dtype=torch.float32, device=device)
@@ -577,7 +603,10 @@ def run_neural_closed_loop_episode(
                 z_t = k_g * mu_q + (1.0 - k_g) * prev_mu_p
                 surp_val = float(model.compute_surprise(mu_q, lv_q, prev_mu_p, prev_lv_p, obs_vis=obs_vis).item())
                 prev_bp = torch.sigmoid(burn_logit_mem)
-            _, raw_bl, _ = model.probe(h, z_t, static_ctx, s32, goes_t, smoke_t, prev_bp)
+            _, raw_bl, _, h32 = model.probe(
+                h, z_t, static_ctx, s32, goes_t, smoke_t, prev_bp,
+                h32_prev=h32, has_prior=(hp_zero if prev_mu_p is None else hp_one),
+            )
             burn_logit_mem = raw_bl if prev_mu_p is None else (burn_logit_mem + torch.nn.functional.softplus(raw_bl - burn_logit_mem))
 
             surprise_trace.append(round(surp_val, 4))
@@ -599,7 +628,7 @@ def run_neural_closed_loop_episode(
                 }
                 wind_seq = est_wind.unsqueeze(1).repeat(1, horizon, 1)
                 scores = model.evaluate_counterfactual_policy(
-                    h, z_t, static_ctx, wui_t, cand_tensors, wind_seq, n_samples=16, burn_logit_init=burn_logit_mem
+                    h, z_t, static_ctx, wui_t, cand_tensors, wind_seq, n_samples=16, burn_logit_init=burn_logit_mem, h32_init=h32
                 )
                 best_name = min(scores.keys(), key=lambda k: scores[k]["score"])
                 selected_line = best_name
@@ -688,6 +717,7 @@ def main() -> None:
         ckpt = torch.load(args.init_ckpt, map_location=device)
         state = ckpt["model"] if "model" in ckpt else ckpt
         model.load_state_dict(state, strict=False)
+        model.burn_temp.fill_(1.0)
         print(f"Warm-started from {args.init_ckpt}")
 
     ckpt_out = out_dir / "best_satfire_wm_causal.pt"
@@ -718,6 +748,7 @@ def main() -> None:
         if args.init_ckpt and Path(args.init_ckpt).exists():
             ck_ab = torch.load(args.init_ckpt, map_location=device)
             model_nomono.load_state_dict(ck_ab["model"] if "model" in ck_ab else ck_ab, strict=False)
+            model_nomono.burn_temp.fill_(1.0)
         ab_ckpt = out_dir / "_tmp_nomono_ablation.pt"
         train_causal_world_model(
             model_nomono,

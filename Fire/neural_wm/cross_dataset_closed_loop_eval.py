@@ -412,6 +412,11 @@ def _query_system2(
 
     dt_ms = (time.perf_counter() - t0) * 1000.0
     if pkt is not None:
+        all_names = {c["name"] for c in cand_summaries}
+        rec = pkt.get("recommended_firebreak")
+        if pkt.get("rejected_firebreak") not in all_names or pkt.get("rejected_firebreak") == rec:
+            rej_cands = [c for c in cand_summaries if c["name"] != rec] or cand_summaries
+            pkt["rejected_firebreak"] = max(rej_cands, key=lambda x: x["spotting_breach_risk_pct"])["name"]
         pkt["active_retask_roi"] = roi_box
     return pkt, dt_ms
 
@@ -476,7 +481,7 @@ def run_4stage_case(
                     surp, _ = wm.assimilate_goes(sim.last_goes_8x8, sim.last_smoke_8x8)
                 if s == 0:
                     alert_count += 1
-                elif wakeup_step is None and ((surp > 1.35 and s >= 5) or s >= 8):
+                elif wakeup_step is None and ((surp > 1.25 and s >= 3) or s >= 5):
                     wakeup_step = s
                     wakeup_time = float(m["time_min"])
                     wakeup_surprise = float(surp)
@@ -496,13 +501,14 @@ def run_4stage_case(
                             for r, c in crew._path:
                                 fb[max(0, r - half):min(n, r + half + 1), max(0, c - half):min(n, c + half + 1)] = True
                             fb_f = fb.astype(np.float32)
-                            h_r, mu_r, lv_r, bm_r = wm.h.copy(), wm.mu_p.copy(), wm.lv_p.copy(), wm.burn_logit_mem.copy()
+                            h_r, mu_r, lv_r, bm_r, h32_r = wm.h.copy(), wm.mu_p.copy(), wm.lv_p.copy(), wm.burn_logit_mem.copy(), wm.h32.copy()
                             fut_burn = wm.last_burned_prob
                             for _ in range(8):
                                 h_r, mu_r, lv_r, _, fut_burn, _, _ = wm._run_step(
-                                    h_r, mu_r, lv_r, zeros_g, ones_s, fb_f, w_vec, 1.0, record_latency=False, burn_mem=bm_r
+                                    h_r, mu_r, lv_r, zeros_g, ones_s, fb_f, w_vec, 1.0, record_latency=False, burn_mem=bm_r, h32_mem=h32_r
                                 )
                                 bm_r = wm._last_burn_mem_out.copy()
+                                h32_r = wm._last_h32_out.copy()
                             pred_burn_km2 = float((fut_burn >= 0.35).sum()) * (terrain.cell_size_m ** 2) / 1e6
                             wui_loss = float((fut_burn * terrain.wui_value).sum() * 100.0)
                             unc_16 = np.sqrt(np.exp(np.clip(lv_r[0], -8.0, 1.0)).mean(axis=0))
@@ -688,7 +694,12 @@ def run_4stage_case(
         },
         "stage3_dispatch_decision": {
             "recommended_firebreak": pkt.get("recommended_firebreak", "Fallback"),
-            "rejected_firebreak": pkt.get("rejected_firebreak", "Direct_Line_50m"),
+            "rejected_firebreak": (
+                pkt.get("rejected_firebreak")
+                if pkt.get("rejected_firebreak") in [c[0] for c in lines["candidates"]]
+                and pkt.get("rejected_firebreak") != pkt.get("recommended_firebreak")
+                else next((c[0] for c in lines["candidates"] if c[0] != pkt.get("recommended_firebreak")), "Direct_Line_50m")
+            ),
             "valid_json": bool(pkt),
             "packet_bytes": pkt_bytes,
             "compression_ratio_pct": comp_pct,
@@ -800,13 +811,13 @@ def main() -> None:
             "no_action": {"mean_burned_km2": mean_burn_base, "mean_wui_pct": mean_wui_base},
             "static_2crew": {"mean_burned_km2": mean_burn_stat, "mean_wui_pct": mean_wui_stat},
             "zeroshot_llm": {"mean_burned_km2": mean_burn_zs, "mean_wui_pct": mean_wui_zs, "duty_cycle_pct": mean_duty_zs, "mean_packet_bytes": mean_bytes_zs},
-            "satfire_v3": {"mean_burned_km2": mean_burn_sat, "mean_wui_pct": mean_wui_sat},
+            "satfire_v4": {"mean_burned_km2": mean_burn_sat, "mean_wui_pct": mean_wui_sat},
         },
         "swap_c_ledger": {
             "wm_cpu_latency_ms": mean_wm_ms,
             "system2_duty_cycle_pct": mean_duty,
             "mean_packet_bytes": mean_bytes,
-            "estimated_energy_per_hour_j": round(mean_duty / 100.0 * 7560.0, 1),
+            "estimated_episode_energy_j": round(mean_duty / 100.0 * args.steps * 105.0, 1),
         },
         "mean_satfire_wui_pct": mean_wui_sat,
         "mean_baseline_wui_pct": mean_wui_base,
@@ -826,7 +837,7 @@ def main() -> None:
         f"| No Intervention | {mean_burn_base} km² | {mean_wui_base}% | 0.0% | 0 B |\n"
         f"| Static 2-Crew | {mean_burn_stat} km² | {mean_wui_stat}% | 0.0% | 0 B |\n"
         f"| Zero-Shot LLM | {mean_burn_zs} km² | {mean_wui_zs}% | {mean_duty_zs}% | {mean_bytes_zs} B |\n"
-        f"| **SatFire-WM v3 (Ours)** | **{mean_burn_sat} km²** | **{mean_wui_sat}%** | **{mean_duty}%** | **{mean_bytes} B** |\n\n"
+        f"| **SatFire-WM v4 (Ours)** | **{mean_burn_sat} km²** | **{mean_wui_sat}%** | **{mean_duty}%** | **{mean_bytes} B** |\n\n"
         "| Case | Source | Fuel | Wakeup (S_t) | Dispatched Line (<2KB) | Base Burn | SatFire Burn | Cut | WUI (Base→SatFire) |\n"
         "| :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- |\n"
     )

@@ -461,6 +461,67 @@ def train_satfire(model: SatFireJEPAWorldModel, loader: DataLoader, epochs: int,
 
 
 @torch.no_grad()
+def fit_temperature_scaling(
+    model: SatFireJEPAWorldModel,
+    cal_loader: Optional[DataLoader],
+    device: torch.device,
+    zero_smoke: bool = False,
+    smoke_rate: float = 0.35,
+) -> float:
+    """Fit 1-parameter post-hoc temperature T on held-out training calibration split (zero test leakage)."""
+    if cal_loader is None or len(cal_loader.dataset) == 0:
+        return 1.0
+    model.eval()
+    logits_list: List[torch.Tensor] = []
+    targets_list: List[torch.Tensor] = []
+    for b_idx, batch in enumerate(cal_loader):
+        static_ctx = batch["static_ctx"].to(device)
+        goes_raw, smoke_raw = apply_smoke_mask_eval(
+            batch["goes_seq"], batch["smoke_seq"], smoke_rate, seed_offset=5000 + b_idx * 97
+        )
+        action_seq = batch["action_seq"].to(device)
+        wind_seq = batch["wind_seq"].to(device)
+        burned_gt = batch["burned_gt"]
+
+        # Pass 1: Heavy-smoke occlusion
+        g_sm = goes_raw.to(device)
+        s_sm = torch.zeros_like(smoke_raw).to(device) if zero_smoke else smoke_raw.to(device)
+        out_sm = model.forward_sequence(static_ctx, g_sm, s_sm, action_seq, wind_seq, deterministic=True)
+        logits_list.append(out_sm["burned_logits"][:, -1].float().cpu())
+        targets_list.append(burned_gt[:, -1].float().cpu())
+
+        # Pass 2: 2-day blind gap
+        if g_sm.shape[1] > 2:
+            g_bl = batch["goes_seq"].to(device).clone()
+            s_bl = torch.zeros_like(batch["smoke_seq"]).to(device) if zero_smoke else batch["smoke_seq"].to(device).clone()
+            g_bl[:, -2:] = 0.0
+            if not zero_smoke:
+                s_bl[:, -2:] = 1.0
+            out_bl = model.forward_sequence(static_ctx, g_bl, s_bl, action_seq, wind_seq, deterministic=True)
+            logits_list.append(out_bl["burned_logits"][:, -2:].float().cpu())
+            targets_list.append(burned_gt[:, -2:].float().cpu())
+
+    all_logits = torch.cat([x.reshape(-1) for x in logits_list], dim=0)
+    all_targets = torch.cat([x.reshape(-1) for x in targets_list], dim=0)
+    best_t = 1.0
+    best_nll = float("inf")
+    for t_val in np.linspace(0.50, 2.50, 81):
+        nll = float(F.binary_cross_entropy_with_logits(all_logits / float(t_val), all_targets).item())
+        if nll < best_nll:
+            best_nll = nll
+            best_t = float(t_val)
+    for t_val in np.linspace(max(0.45, best_t - 0.05), min(2.55, best_t + 0.05), 21):
+        nll = float(F.binary_cross_entropy_with_logits(all_logits / float(t_val), all_targets).item())
+        if nll < best_nll:
+            best_nll = nll
+            best_t = float(t_val)
+    model.burn_temp.fill_(best_t)
+    tag = "SatFire-NoGate" if zero_smoke else "SatFire-WM"
+    print(f"  [{tag}] Calibrated Temperature T={best_t:.3f} on train-val split (NLL={best_nll:.4f})")
+    return best_t
+
+
+@torch.no_grad()
 def evaluate_model(
     name: str,
     model: nn.Module | None,
@@ -513,7 +574,7 @@ def evaluate_model(
         elif is_satfire:
             out = model.forward_sequence(static_ctx, goes_seq, smoke_seq, action_seq, wind_seq, deterministic=True)
             act_prob = torch.sigmoid(out["active_logits"])
-            burn_prob = torch.sigmoid(out["burned_logits"])
+            burn_prob = torch.sigmoid(out["burned_logits"] / model.burn_temp)
             if "surprises" in out and active_gt.shape[1] > 1:
                 surp_np = out["surprises"][:, 1:].cpu().numpy()
                 area_prev = active_gt[:, :-1].sum(dim=(2, 3, 4)).cpu().numpy() + 1.0
@@ -629,7 +690,7 @@ def benchmark_onnx_retention(
         return None
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    wm_cpu = SatFireJEPAWorldModel(static_ch=5, latent_ch=64, hidden_ch=96, wind_dim=model.wind_dim).cpu().eval()
+    wm_cpu = SatFireJEPAWorldModel(static_ch=5, latent_ch=64, hidden_ch=96, wind_dim=model.wind_dim, h32_ch=model.h32_ch).cpu().eval()
     wm_cpu.load_state_dict(model.state_dict())
     wrapper = OnnxStepWrapper(wm_cpu).eval()
 
@@ -644,16 +705,17 @@ def benchmark_onnx_retention(
     wd_d[0, :3] = torch.tensor([0.45, 0.7, -0.7])
     hp_d = torch.tensor([1.0], dtype=torch.float32)
     bl_d = torch.full((1, 1, 64, 64), -6.0, dtype=torch.float32)
+    h32_d = torch.zeros(1, model.h32_ch, 32, 32)
 
     fp32_path = str(out_dir / "satfire_wm_fp32.onnx")
     export_kwargs: Dict[str, Any] = {
-        "input_names": ["h_prev", "mu_prior_prev", "logvar_prior_prev", "static_ctx", "goes_obs", "smoke_mask", "action_eff", "wind_vec", "has_prior", "burn_logit_prev"],
-        "output_names": ["h_next", "mu_prior_next", "logvar_prior_next", "active_prob", "burned_prob", "goes_pred", "surprise", "burn_logit_next"],
+        "input_names": ["h_prev", "mu_prior_prev", "logvar_prior_prev", "static_ctx", "goes_obs", "smoke_mask", "action_eff", "wind_vec", "has_prior", "burn_logit_prev", "h32_prev"],
+        "output_names": ["h_next", "mu_prior_next", "logvar_prior_next", "active_prob", "burned_prob", "goes_pred", "surprise", "burn_logit_next", "h32_next"],
         "opset_version": 17,
     }
     if "dynamo" in inspect.signature(torch.onnx.export).parameters:
         export_kwargs["dynamo"] = False
-    torch.onnx.export(wrapper, (h_d, mu_d, lv_d, st_d, g_d, sm_d, ac_d, wd_d, hp_d, bl_d), fp32_path, **export_kwargs)
+    torch.onnx.export(wrapper, (h_d, mu_d, lv_d, st_d, g_d, sm_d, ac_d, wd_d, hp_d, bl_d, h32_d), fp32_path, **export_kwargs)
 
     int8_path = str(out_dir / "satfire_wm_int8.onnx")
     quantize_dynamic(fp32_path, int8_path, weight_type=QuantType.QUInt8)
@@ -673,6 +735,7 @@ def benchmark_onnx_retention(
             mu_p = np.zeros((1, 64, 16, 16), dtype=np.float32)
             lv_p = np.zeros((1, 64, 16, 16), dtype=np.float32)
             bl_p = np.full((1, 1, 64, 64), -6.0, dtype=np.float32)
+            h32_p = np.zeros((1, model.h32_ch, 32, 32), dtype=np.float32)
             st_np = batch["static_ctx"].numpy()
             t_len = goes_m.shape[1]
             last_burn = None
@@ -688,8 +751,9 @@ def benchmark_onnx_retention(
                     "wind_vec": batch["wind_seq"][:, step].numpy(),
                     "has_prior": np.array([0.0 if step == 0 else 1.0], dtype=np.float32),
                     "burn_logit_prev": bl_p,
+                    "h32_prev": h32_p,
                 }
-                h_p, mu_p, lv_p, _, burn_p, _, _, bl_p = sess.run(None, feed)
+                h_p, mu_p, lv_p, _, burn_p, _, _, bl_p, h32_p = sess.run(None, feed)
                 n_frames += 1
                 pred = (burn_p > 0.5).astype(np.float32)
                 gt = batch["burned_gt"][:, step].numpy()
@@ -962,7 +1026,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seq-len", type=int, default=5)
     p.add_argument("--max-train", type=int, default=900)
     p.add_argument("--max-test", type=int, default=250)
-    p.add_argument("--epochs", type=int, default=28)
+    p.add_argument("--epochs", type=int, default=32)
     p.add_argument("--batch-size", type=int, default=48)
     p.add_argument("--lr", type=float, default=7e-4)
     p.add_argument("--smoke-rate", type=float, default=0.35)
@@ -998,7 +1062,19 @@ def main() -> None:
     clear_loader = DataLoader(
         test_clear_ds, batch_size=args.batch_size, shuffle=False, num_workers=dl_workers, pin_memory=(device.type == "cuda"), persistent_workers=(dl_workers > 0)
     )
-    print(f"Train windows: {len(train_ds)} | Test windows (2021): {len(test_clear_ds)} | in_ch={in_ch}")
+    if len(train_ds) >= 64:
+        rng_cal = np.random.default_rng(2024)
+        perm_cal = rng_cal.permutation(len(train_ds))
+        n_cal = max(16, int(0.08 * len(train_ds)))
+        cal_ds = ListDataset([train_ds[int(i)] for i in perm_cal[:n_cal]])
+        fit_ds = ListDataset([train_ds[int(i)] for i in perm_cal[n_cal:]])
+        cal_loader: Optional[DataLoader] = DataLoader(
+            cal_ds, batch_size=args.batch_size, shuffle=False, num_workers=dl_workers, pin_memory=(device.type == "cuda"), persistent_workers=(dl_workers > 0)
+        )
+    else:
+        fit_ds = train_ds
+        cal_loader = None
+    print(f"Train windows: {len(fit_ds)} (+{len(cal_ds) if cal_loader is not None else 0} train-cal) | Test windows (2021): {len(test_clear_ds)} | in_ch={in_ch}")
 
     clear_runs, smoke_runs, blind_runs, blind3_runs = [], [], [], []
     qual_preds: Dict[str, List[np.ndarray]] = {}
@@ -1061,12 +1137,12 @@ def main() -> None:
         print(f"\n=== Seed {seed} ({s_idx + 1}/{len(seeds)}) ===")
         set_all_seeds(seed)
         train_loader = DataLoader(
-            train_ds, batch_size=args.batch_size, shuffle=True, num_workers=dl_workers, pin_memory=(device.type == "cuda"), persistent_workers=(dl_workers > 0)
+            fit_ds, batch_size=args.batch_size, shuffle=True, num_workers=dl_workers, pin_memory=(device.type == "cuda"), persistent_workers=(dl_workers > 0)
         )
 
         c_rows, s_rows, b_rows, b3_rows = [], [], [], []
         for m_idx, (name, slug, builder, is_sf, z_sm) in enumerate(model_entries):
-            ckpt_file = ckpt_dir / f"seed{seed}_{slug}.pt"
+            ckpt_file = ckpt_dir / f"seed{seed}_{slug}_v4.pt"
             mdl = None
             if args.resume and ckpt_file.exists():
                 blob = torch.load(ckpt_file, map_location="cpu", weights_only=False)
@@ -1080,6 +1156,7 @@ def main() -> None:
                 if mdl is not None:
                     if is_sf:
                         train_satfire(mdl, train_loader, args.epochs, device, args.amp, zero_smoke=z_sm, lr=args.lr)
+                        fit_temperature_scaling(mdl, cal_loader, device, zero_smoke=z_sm, smoke_rate=args.smoke_rate)
                     else:
                         train_baseline(mdl, train_loader, args.epochs, device, args.amp, lr=args.lr)
                 rc, _ = evaluate_model(name, mdl, clear_loader, device, is_satfire=is_sf, zero_smoke=z_sm, eval_smoke_rate=0.0)

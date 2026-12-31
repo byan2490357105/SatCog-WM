@@ -354,11 +354,12 @@ def build_fig4_and_table5(root: Path, fig_dir: Path, tab_dir: Path, edge_prof: O
         zs_duty = fw.get("zeroshot_llm", {}).get("duty_cycle_pct", cr["swap_c_ledger"]["system2_duty_cycle_pct"])
         zs_bytes = fw.get("zeroshot_llm", {}).get("mean_packet_bytes", "~300")
         zs_bytes_str = f"{zs_bytes:.1f} B" if isinstance(zs_bytes, (int, float)) else f"{zs_bytes} B"
+        sf_fw = fw.get("satfire_v4") or fw.get("satfire_v3")
         t5.extend([
             f"No Intervention & {fw['no_action']['mean_burned_km2']:.2f} & {fw['no_action']['mean_wui_pct']:.2f}\\% & 0.0\\% & 0 B \\\\",
             f"Static 2-Crew & {fw['static_2crew']['mean_burned_km2']:.2f} & {fw['static_2crew']['mean_wui_pct']:.2f}\\% & 0.0\\% & 0 B \\\\",
             f"Zero-Shot LLM & {fw['zeroshot_llm']['mean_burned_km2']:.2f} & {fw['zeroshot_llm']['mean_wui_pct']:.2f}\\% & {zs_duty}\\% & {zs_bytes_str} \\\\",
-            f"\\textbf{{SatFire-WM v3}} & \\textbf{{{fw['satfire_v3']['mean_burned_km2']:.2f}}} & \\textbf{{{fw['satfire_v3']['mean_wui_pct']:.2f}\\%}} & \\textbf{{{cr['swap_c_ledger']['system2_duty_cycle_pct']}\\%}} & \\textbf{{{cr['mean_packet_bytes']} B}} \\\\",
+            f"\\textbf{{SatFire-WM}} & \\textbf{{{sf_fw['mean_burned_km2']:.2f}}} & \\textbf{{{sf_fw['mean_wui_pct']:.2f}\\%}} & \\textbf{{{cr['swap_c_ledger']['system2_duty_cycle_pct']}\\%}} & \\textbf{{{cr['mean_packet_bytes']} B}} \\\\",
         ])
     else:
         b_mean = np.mean([c["stage4_fire_suppression"]["baseline_burned_km2"] for c in cases])
@@ -423,7 +424,7 @@ def build_fig5(root: Path, fig_dir: Path) -> Optional[Dict[str, Any]]:
     ax_blk.plot(xb, [r["baseline_wui_pct"] for r in sm], ":o", color="#94A3B8", lw=1.8, label="No Intervention")
     ax_blk.set_xlabel("GOES Sensor Blackout Rate (%)")
     ax_blk.set_ylabel("WUI Assets Protected (%)")
-    ax_blk.set_title("(c) Blackout Stress (Mean over ±24° Shifts)" if has_shift else "(b) Adversarial Sensor Blackout")
+    ax_blk.set_title("(c) Adversarial Smoke Blackout Stress" if has_shift else "(b) Adversarial Sensor Blackout")
     ax_blk.set_ylim(45, 104)
     ax_blk.legend(frameon=False)
 

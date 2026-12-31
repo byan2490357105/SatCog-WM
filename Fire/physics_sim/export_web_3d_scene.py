@@ -153,6 +153,8 @@ class OnnxDeployedWorldModel:
 
         in_map = {inp.name: inp for inp in self.sess.get_inputs()}
         self._has_burn_mem = "burn_logit_prev" in in_map
+        self._has_h32 = "h32_prev" in in_map
+        self._h32_ch = int(in_map["h32_prev"].shape[1]) if self._has_h32 and isinstance(in_map["h32_prev"].shape[1], int) else 24
         w_shape = in_map["wind_vec"].shape if "wind_vec" in in_map else (1, 3)
         self._wind_dim = int(w_shape[-1]) if isinstance(w_shape[-1], int) else 3
 
@@ -162,6 +164,8 @@ class OnnxDeployedWorldModel:
         self.lv_p = np.zeros((1, 64, self.n // 4, self.n // 4), dtype=np.float32)
         self.burn_logit_mem = np.full((1, 1, self.n, self.n), -6.0, dtype=np.float32)
         self._last_burn_mem_out = self.burn_logit_mem.copy()
+        self.h32 = np.zeros((1, self._h32_ch, self.n // 2, self.n // 2), dtype=np.float32)
+        self._last_h32_out = self.h32.copy()
         self.has_prior = False
 
         self.est_wind_mph = 35.0
@@ -199,6 +203,7 @@ class OnnxDeployedWorldModel:
         has_prior_flag: float,
         record_latency: bool = True,
         burn_mem: Optional[np.ndarray] = None,
+        h32_mem: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
         act = np.stack([fb_mask_f32, fb_mask_f32 * 0.5], axis=0)[None, ...].astype(np.float32)
         if wind_vec.shape[-1] != self._wind_dim:
@@ -224,6 +229,8 @@ class OnnxDeployedWorldModel:
         }
         if self._has_burn_mem:
             feed["burn_logit_prev"] = burn_mem if burn_mem is not None else self.burn_logit_mem
+        if self._has_h32:
+            feed["h32_prev"] = h32_mem if h32_mem is not None else self.h32
         t0 = time.perf_counter()
         outs = self.sess.run(None, feed)
         dt_ms = (time.perf_counter() - t0) * 1000.0
@@ -232,6 +239,8 @@ class OnnxDeployedWorldModel:
         h_next, mu_next, lv_next, active_p, burned_p, goes_pred, surprise = outs[:7]
         if len(outs) > 7:
             self._last_burn_mem_out = outs[7]
+        if len(outs) > 8:
+            self._last_h32_out = outs[8]
         return h_next, mu_next, lv_next, active_p[0, 0], burned_p[0, 0], goes_pred[0, 0], float(surprise[0])
 
     def assimilate_goes(
@@ -244,10 +253,12 @@ class OnnxDeployedWorldModel:
         wind_vec = self._format_wind(self.est_wind_mph, self.est_wr, self.est_wc)
         first = not self.has_prior
         h_n, mu_n, lv_n, act_p, burn_p, goes_pred, raw_kl = self._run_step(
-            self.h, self.mu_p, self.lv_p, goes_8x8, smoke_8x8, fb_f, wind_vec, 0.0 if first else 1.0, burn_mem=self.burn_logit_mem
+            self.h, self.mu_p, self.lv_p, goes_8x8, smoke_8x8, fb_f, wind_vec, 0.0 if first else 1.0,
+            burn_mem=self.burn_logit_mem, h32_mem=self.h32,
         )
         self.h, self.mu_p, self.lv_p = h_n, mu_n, lv_n
         self.burn_logit_mem = self._last_burn_mem_out.copy()
+        self.h32 = self._last_h32_out.copy()
         self.has_prior = True
         self.last_active_prob = act_p
         self.last_burned_prob = burn_p
@@ -301,7 +312,7 @@ class OnnxDeployedWorldModel:
 
     def forecast_overlay(self, lookahead_steps: int = 5) -> Dict[str, Any]:
         """Roll out real ONNX prior open-loop for +30m forecast overlay."""
-        h, mu, lv, bm = self.h.copy(), self.mu_p.copy(), self.lv_p.copy(), self.burn_logit_mem.copy()
+        h, mu, lv, bm, h32 = self.h.copy(), self.mu_p.copy(), self.lv_p.copy(), self.burn_logit_mem.copy(), self.h32.copy()
         fb_f = self.wm_fb_mask.astype(np.float32)
         wind_vec = self._format_wind(self.est_wind_mph, self.est_wr, self.est_wc)
         zeros_goes = np.zeros((8, 8), dtype=np.float32)
@@ -309,9 +320,10 @@ class OnnxDeployedWorldModel:
         fut_burn = self.last_burned_prob
         for _ in range(max(1, lookahead_steps)):
             h, mu, lv, _, fut_burn, _, _ = self._run_step(
-                h, mu, lv, zeros_goes, ones_smoke, fb_f, wind_vec, 1.0, record_latency=False, burn_mem=bm
+                h, mu, lv, zeros_goes, ones_smoke, fb_f, wind_vec, 1.0, record_latency=False, burn_mem=bm, h32_mem=h32
             )
             bm = self._last_burn_mem_out.copy()
+            h32 = self._last_h32_out.copy()
         f = self.n // 16
         wm_16x16 = [round(float(x), 2) for x in fut_burn.reshape(16, f, 16, f).mean(axis=(1, 3)).ravel()]
         front_mask = (fut_burn >= 0.35) & (self.last_burned_prob < 0.35) & (~self.wm_fb_mask)
@@ -349,13 +361,14 @@ class OnnxDeployedWorldModel:
                 c0, c1 = max(0, c - half), min(self.n, c + half + 1)
                 fb[r0:r1, c0:c1] = True
             fb_f = fb.astype(np.float32)
-            h, mu, lv, bm = self.h.copy(), self.mu_p.copy(), self.lv_p.copy(), self.burn_logit_mem.copy()
+            h, mu, lv, bm, h32 = self.h.copy(), self.mu_p.copy(), self.lv_p.copy(), self.burn_logit_mem.copy(), self.h32.copy()
             fut_burn = self.last_burned_prob
             for _ in range(8):
                 h, mu, lv, _, fut_burn, _, _ = self._run_step(
-                    h, mu, lv, zeros_goes, ones_smoke, fb_f, wind_vec, 1.0, record_latency=False, burn_mem=bm
+                    h, mu, lv, zeros_goes, ones_smoke, fb_f, wind_vec, 1.0, record_latency=False, burn_mem=bm, h32_mem=h32
                 )
                 bm = self._last_burn_mem_out.copy()
+                h32 = self._last_h32_out.copy()
             wui_loss = float((fut_burn * self.terrain.wui_value).sum() * 100.0)
             unc_16 = np.sqrt(np.exp(np.clip(lv[0], -8.0, 1.0)).mean(axis=0))
             unc_64 = np.repeat(np.repeat(unc_16, 4, axis=0), 4, axis=1)

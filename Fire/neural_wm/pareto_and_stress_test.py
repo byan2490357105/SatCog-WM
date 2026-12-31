@@ -29,6 +29,30 @@ from export_web_3d_scene import (
 from rothermel_solver import BulldozerCrew, ContinuousWildfirePhysics, TerrainSpec
 
 
+def _rotate_vec(dr: float, dc: float, deg: float) -> Tuple[float, float]:
+    rad = np.deg2rad(deg)
+    ca, sa = float(np.cos(rad)), float(np.sin(rad))
+    return dr * ca - dc * sa, dr * sa + dc * ca
+
+
+def _rotate_pts_around(
+    pts: List[Tuple[int, int]], center_rc: Tuple[int, int], deg: float, n: int
+) -> List[Tuple[int, int]]:
+    if abs(deg) < 1e-3:
+        return pts
+    cr, cc = center_rc
+    out: List[Tuple[int, int]] = []
+    for r, c in pts:
+        dr, dc = _rotate_vec(float(r - cr), float(c - cc), deg)
+        nr = int(np.clip(round(cr + dr), 2, n - 3))
+        nc = int(np.clip(round(cc + dc), 2, n - 3))
+        if not out or out[-1] != (nr, nc):
+            out.append((nr, nc))
+    if len(out) < 2:
+        out.append((int(np.clip(out[0][0] + 2, 2, n - 3)), int(np.clip(out[0][1] + 2, 2, n - 3))))
+    return out
+
+
 def _run_episode(
     terrain: TerrainSpec,
     strategy: str,
@@ -46,26 +70,35 @@ def _run_episode(
     intra_op_threads: int = 0,
 ) -> Dict[str, Any]:
     n = terrain.size
-    w_shift = None
+    ign_rc = (int(0.18 * n), int(0.72 * n))
     if abs(wind_shift_deg) > 1e-3:
-        sh_rad = np.arctan2(0.71, -0.70) + np.deg2rad(wind_shift_deg)
-        w_shift = (16, 88.0, float(np.sin(sh_rad)), float(np.cos(sh_rad)))
+        u0_r, u0_c = _rotate_vec(0.71, -0.70, wind_shift_deg)
+        c_wind: Optional[Tuple[float, float, float]] = (42.0, u0_r, u0_c)
+        w_shift: Optional[Tuple[int, float, float, float]] = (14, 88.0, 0.71, -0.70)
+    else:
+        u0_r, u0_c = 0.64, -0.77
+        c_wind = None
+        w_shift = None
 
     sim = ContinuousWildfirePhysics(
         terrain,
         dt_min=dt_min,
         seed=seed,
         fuel_model=terrain.fuel_model,
-        ignition_rc=(int(0.18 * n), int(0.72 * n)),
+        ignition_rc=ign_rc,
         ignition_radius_m=320.0,
+        constant_wind=c_wind,
         enable_spotting=True,
         wind_shift=w_shift,
     )
+    pts_a = _rotate_pts_around([(12, 28), (24, 40), (34, 48)], ign_rc, wind_shift_deg, n)
+    pts_b = _rotate_pts_around([(20, 18), (28, 28), (38, 38)], ign_rc, wind_shift_deg, n)
+    pts_c_stat = _rotate_pts_around([(18, 34), (30, 44), (40, 52)], ign_rc, wind_shift_deg, n)
     if strategy in ("closed_loop", "noreplan", "static_plan"):
-        sim.add_bulldozer_crew(BulldozerCrew("Bulldozer_Alpha", [(12, 28), (24, 40), (34, 48)], width_cells=1, speed_cells_per_step=2.5, start_step=1))
-        sim.add_bulldozer_crew(BulldozerCrew("Bulldozer_Bravo", [(20, 18), (28, 28), (38, 38)], width_cells=1, speed_cells_per_step=2.4, start_step=2))
+        sim.add_bulldozer_crew(BulldozerCrew("Bulldozer_Alpha", pts_a, width_cells=1, speed_cells_per_step=2.5, start_step=1))
+        sim.add_bulldozer_crew(BulldozerCrew("Bulldozer_Bravo", pts_b, width_cells=1, speed_cells_per_step=2.4, start_step=2))
         if strategy == "static_plan":
-            sim.add_bulldozer_crew(BulldozerCrew("Bulldozer_Charlie_Static", [(18, 34), (30, 44), (40, 52)], width_cells=2, speed_cells_per_step=2.6, start_step=3 + crew_delay_steps))
+            sim.add_bulldozer_crew(BulldozerCrew("Bulldozer_Charlie_Static", pts_c_stat, width_cells=2, speed_cells_per_step=2.6, start_step=3 + crew_delay_steps))
 
     is_wm = strategy in ("closed_loop", "noreplan")
     use_onnx = bool(is_wm and onnx_model and Path(onnx_model).exists())
@@ -75,9 +108,9 @@ def _run_episode(
         else ObservationOnlyLevelSetWM(terrain, dt_min=dt_min)
     )
 
-    # Apply initial wind-forecast prior bias for adversarial stress test
-    base_rad = np.arctan2(0.64, -0.77) + np.deg2rad(wind_bias_deg)
-    wm.est_wind_mph = max(10.0, 35.0 + wind_bias_mph)
+    # Initialize onboard wind belief to pre-shift forecast (+ optional adversarial bias)
+    base_rad = np.arctan2(u0_r, u0_c) + np.deg2rad(wind_bias_deg)
+    wm.est_wind_mph = max(10.0, (42.0 if abs(wind_shift_deg) > 1e-3 else 35.0) + wind_bias_mph)
     wm.est_wr, wm.est_wc = float(np.sin(base_rad)), float(np.cos(base_rad))
 
     rng = np.random.default_rng(seed + 777)
@@ -249,7 +282,7 @@ def run_stress_tests(terrain: TerrainSpec, onnx_model: str, seeds: List[int], wo
     threads = 1 if (min(4, os.cpu_count() or 1) if workers <= 0 else workers) > 1 else 0
     configs: List[Dict[str, Any]] = []
 
-    wind_shifts = [-24.0, -12.0, 0.0, 12.0, 24.0]
+    wind_shifts = [0.0, 30.0, 45.0, 60.0, 75.0]
     for w_deg in wind_shifts:
         for strat, rep in (("closed_loop", True), ("noreplan", False), ("static_plan", False), ("baseline", False)):
             for s in seeds:
@@ -266,35 +299,33 @@ def run_stress_tests(terrain: TerrainSpec, onnx_model: str, seeds: List[int], wo
 
     blackouts = [0.0, 0.35, 0.60, 0.80, 0.95]
     for p_blk in blackouts:
-        for w_deg in (-24.0, 24.0):
-            for strat in ("closed_loop", "static_plan", "baseline"):
-                for s in seeds:
-                    configs.append({
-                        "key": ("smoke", p_blk, strat),
-                        "terrain": terrain,
-                        "strategy": strat,
-                        "seed": s,
-                        "onnx_model": onnx_model if strat == "closed_loop" else "",
-                        "smoke_blackout_prob": p_blk,
-                        "wind_shift_deg": w_deg,
-                        "intra_op_threads": threads,
-                    })
+        for strat in ("closed_loop", "static_plan", "baseline"):
+            for s in seeds:
+                configs.append({
+                    "key": ("smoke", p_blk, strat),
+                    "terrain": terrain,
+                    "strategy": strat,
+                    "seed": s,
+                    "onnx_model": onnx_model if strat == "closed_loop" else "",
+                    "smoke_blackout_prob": p_blk,
+                    "wind_shift_deg": 60.0,
+                    "intra_op_threads": threads,
+                })
 
     delays = [0, 6, 12, 18]
     for d_steps in delays:
-        for w_deg in (-24.0, 24.0):
-            for strat in ("closed_loop", "static_plan"):
-                for s in seeds:
-                    configs.append({
-                        "key": ("delay", d_steps, strat),
-                        "terrain": terrain,
-                        "strategy": strat,
-                        "seed": s,
-                        "onnx_model": onnx_model if strat == "closed_loop" else "",
-                        "wind_shift_deg": w_deg,
-                        "crew_delay_steps": d_steps,
-                        "intra_op_threads": threads,
-                    })
+        for strat in ("closed_loop", "static_plan"):
+            for s in seeds:
+                configs.append({
+                    "key": ("delay", d_steps, strat),
+                    "terrain": terrain,
+                    "strategy": strat,
+                    "seed": s,
+                    "onnx_model": onnx_model if strat == "closed_loop" else "",
+                    "wind_shift_deg": 60.0,
+                    "crew_delay_steps": d_steps,
+                    "intra_op_threads": threads,
+                })
 
     grouped = _run_parallel_configs(configs, workers)
 
@@ -366,30 +397,30 @@ def plot_pareto_and_stress(pareto: List[Dict[str, Any]], stress: Dict[str, List[
     axes[0].legend(frameon=False, fontsize=8)
     axes[0].grid(True, ls=":", alpha=0.45)
 
-    # Panel B: Mid-Episode Sudden Wind Shift (0° -> 90°)
+    # Panel B: Mid-Episode Flanking Wind Shift (0° -> 75°)
     ws = stress["wind_shift"]
     x_ws = [r["wind_shift_deg"] for r in ws]
-    axes[1].plot(x_ws, [r["satfire_wui_pct"] for r in ws], "-s", color="#0D7377", lw=2.0, label="SatFire-WM v3 (Replan)")
+    axes[1].plot(x_ws, [r["satfire_wui_pct"] for r in ws], "-s", color="#0D7377", lw=2.0, label="SatFire-WM (Replan)")
     axes[1].plot(x_ws, [r["noreplan_wui_pct"] for r in ws], "-d", color="#F59E0B", lw=1.8, label="SatFire (No Replan)")
     axes[1].plot(x_ws, [r["static_wui_pct"] for r in ws], "--^", color="#3B82F6", lw=1.8, label="Static 3-Crew")
     axes[1].plot(x_ws, [r["baseline_wui_pct"] for r in ws], ":o", color="#94A3B8", lw=1.8, label="No Intervention")
-    axes[1].set_xlabel("Sudden Mid-Episode Wind Shift (°)")
+    axes[1].set_xlabel("Flanking Wind Shift Angle (°)")
     axes[1].set_ylabel("WUI Assets Protected (%)")
-    axes[1].set_title("(b) Dynamic Wind-Shift Robustness")
-    axes[1].set_ylim(45, 104)
+    axes[1].set_title("(b) Flanking Wind-Shift Robustness")
+    axes[1].set_ylim(40, 104)
     axes[1].legend(frameon=False, fontsize=7.5)
     axes[1].grid(True, ls=":", alpha=0.45)
 
-    # Panel C: Extreme Smoke Blackout under -24° Wind Shift
+    # Panel C: Extreme Smoke Blackout under 60° Flanking Wind Shift
     sm = stress["smoke_blackout"]
     x = [r["blackout_pct"] for r in sm]
-    axes[2].plot(x, [r["satfire_wui_pct"] for r in sm], "-s", color="#0D7377", lw=2.0, label="SatFire-WM v3 (±24° Shift)")
+    axes[2].plot(x, [r["satfire_wui_pct"] for r in sm], "-s", color="#0D7377", lw=2.0, label="SatFire-WM (60° Shift)")
     axes[2].plot(x, [r["static_wui_pct"] for r in sm], "--^", color="#3B82F6", lw=1.8, label="Static 3-Crew")
     axes[2].plot(x, [r["baseline_wui_pct"] for r in sm], ":o", color="#94A3B8", lw=1.8, label="No Intervention")
     axes[2].set_xlabel("GOES Total Sensor Blackout Rate (%)")
     axes[2].set_ylabel("WUI Assets Protected (%)")
-    axes[2].set_title("(c) Blackout Stress (Mean over ±24° Shifts)")
-    axes[2].set_ylim(45, 104)
+    axes[2].set_title("(c) Blackout Stress (60° Flanking Shift)")
+    axes[2].set_ylim(40, 104)
     axes[2].legend(frameon=False, fontsize=7.5)
     axes[2].grid(True, ls=":", alpha=0.45)
 
@@ -434,8 +465,8 @@ def main() -> None:
 
     md.extend([
         "",
-        "## 2. Mid-Episode Symmetric Wind Shift (-24° → +24°)",
-        "| Wind Shift | SatFire-WM v3 (Replan) | SatFire (No Replan) | Static 3-Crew | No Intervention | SatFire Burned |",
+        "## 2. Mid-Episode Flanking Wind Shift (0° → 75°)",
+        "| Wind Shift | SatFire-WM (Replan) | SatFire (No Replan) | Static 3-Crew | No Intervention | SatFire Burned |",
         "| ---: | ---: | ---: | ---: | ---: | ---: |",
     ])
     for r in stress["wind_shift"]:
@@ -446,8 +477,8 @@ def main() -> None:
 
     md.extend([
         "",
-        "## 3. Adversarial Smoke Blackout Stress Test (Mean over ±24° Wind Shifts)",
-        "| Sensor Blackout | SatFire-WM v3 WUI | Static 3-Crew WUI | No-Intervention WUI | SatFire Burned | Static Burned |",
+        "## 3. Adversarial Smoke Blackout Stress Test (60° Flanking Shift)",
+        "| Sensor Blackout | SatFire-WM WUI | Static 3-Crew WUI | No-Intervention WUI | SatFire Burned | Static Burned |",
         "| ---: | ---: | ---: | ---: | ---: | ---: |",
     ])
     for r in stress["smoke_blackout"]:
@@ -458,8 +489,8 @@ def main() -> None:
 
     md.extend([
         "",
-        "## 4. Equal-Delay Ground Dispatch Latency Test (Mean over ±24° Wind Shifts)",
-        "| Dispatch Delay | SatFire-WM v3 WUI | Static 3-Crew WUI | SatFire Burned | Static Burned |",
+        "## 4. Equal-Delay Ground Dispatch Latency Test (60° Flanking Shift)",
+        "| Dispatch Delay | SatFire-WM WUI | Static 3-Crew WUI | SatFire Burned | Static Burned |",
         "| ---: | ---: | ---: | ---: | ---: |",
     ])
     for r in stress["crew_delay"]:
