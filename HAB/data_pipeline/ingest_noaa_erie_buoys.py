@@ -23,6 +23,7 @@ import re
 import shutil
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urljoin
 
 import numpy as np
 
@@ -35,6 +36,7 @@ from build_real_hab_dataset import GRID_SIZE, LAKE_CONFIGS, make_canonical_grid
 
 # Public NOAA NCEI Accession URLs for GLERL/CIGLR Western Lake Erie HAB Monitoring (DOI: 10.25921/11da-3x54)
 NCEI_ACCESSION_URLS = [
+    "https://www.ncei.noaa.gov/data/oceans/ncei/archive/data/0276355/",
     "https://www.ncei.noaa.gov/data/oceans/ncei/archive/data/0254720/",
     "https://www.ncei.noaa.gov/data/oceans/ncei/archive/data/0209116/",
     "https://www.ncei.noaa.gov/data/oceans/ncei/archive/data/0187718/",
@@ -75,19 +77,39 @@ def _find_col(headers: List[str], patterns: List[str]) -> Optional[str]:
     return None
 
 
-def _discover_ncei_csv_links(timeout: int = 20) -> List[str]:
+def _discover_ncei_csv_links(timeout: int = 20, max_depth: int = 4, max_pages: int = 40) -> List[str]:
     if requests is None:
         return []
     links: List[str] = []
-    for base in NCEI_ACCESSION_URLS:
+    visited: set = set()
+    queue: List[Tuple[str, str, int]] = [(b, b, 0) for b in NCEI_ACCESSION_URLS]
+    pages_fetched = 0
+
+    while queue and pages_fetched < max_pages:
+        cur_url, root_url, depth = queue.pop(0)
+        if cur_url in visited:
+            continue
+        visited.add(cur_url)
+        pages_fetched += 1
         try:
-            r = requests.get(base, timeout=timeout)
+            r = requests.get(cur_url, timeout=timeout)
             if r.status_code != 200:
                 continue
-            for m in re.findall(r'href=["\']([^"\']+\.csv)["\']', r.text, flags=re.IGNORECASE):
-                url = m if m.startswith("http") else (base.rstrip("/") + "/" + m.lstrip("/"))
-                if url not in links:
-                    links.append(url)
+            for href in re.findall(r'href=["\']([^"\']+)["\']', r.text, flags=re.IGNORECASE):
+                if not href or href.startswith(("?", "#", "../", "/")) or href == "..":
+                    continue
+                if href.startswith("http") and not href.startswith(root_url):
+                    continue
+                full_url = urljoin(cur_url if cur_url.endswith("/") else cur_url + "/", href)
+                if full_url.lower().endswith(".csv"):
+                    if full_url not in links:
+                        links.append(full_url)
+                elif href.endswith("/") and depth < max_depth and full_url not in visited:
+                    low = href.lower().strip("/")
+                    if low in {"about", "metadata", "supplemental"}:
+                        continue
+                    if full_url.startswith(root_url):
+                        queue.append((full_url, root_url, depth + 1))
         except Exception:
             continue
     return links
