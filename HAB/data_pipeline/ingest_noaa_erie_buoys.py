@@ -24,6 +24,7 @@ import shutil
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin
+import zipfile
 
 import numpy as np
 
@@ -34,13 +35,24 @@ except ImportError:  # pragma: no cover
 
 from build_real_hab_dataset import GRID_SIZE, LAKE_CONFIGS, make_canonical_grid
 
+HTTP_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; SatHAB-WM-Research/1.0; +https://github.com/byan2490357105/SatCog-WM)"
+}
+
 # Public NOAA NCEI Accession URLs for GLERL/CIGLR Western Lake Erie HAB Monitoring (DOI: 10.25921/11da-3x54)
-NCEI_ACCESSION_URLS = [
-    "https://www.ncei.noaa.gov/data/oceans/ncei/archive/data/0276355/",
-    "https://www.ncei.noaa.gov/data/oceans/ncei/archive/data/0254720/",
-    "https://www.ncei.noaa.gov/data/oceans/ncei/archive/data/0209116/",
-    "https://www.ncei.noaa.gov/data/oceans/ncei/archive/data/0187718/",
+NCEI_DIRECT_DATA_URLS = [
+    "https://www.ncei.noaa.gov/data/oceans/archive/arc0152/0209116/1.1/data/0-data/",  # 2019 GLERL/CIGLR
+    "https://www.ncei.noaa.gov/data/oceans/archive/arc0204/0254720/1.1/data/0-data/",  # 2020-2021 GLERL/CIGLR
+    "https://www.ncei.noaa.gov/data/oceans/archive/arc0135/0187718/2.2/data/0-data/",  # 2012-2018 GLERL/CIGLR
 ]
+NCEI_LANDING_URLS = [
+    "https://www.ncei.noaa.gov/archive/accession/0276941",  # 2013-2024 Lake Erie microcystin/chl/water quality
+    "https://www.ncei.noaa.gov/archive/accession/0276355",  # 2021 small-boat transect
+    "https://www.ncei.noaa.gov/archive/accession/0254720",
+    "https://www.ncei.noaa.gov/archive/accession/0209116",
+]
+NCEI_ARCHIVE_PREFIX = "https://www.ncei.noaa.gov/data/oceans/archive/"
+NCEI_ACCESSION_URLS = NCEI_DIRECT_DATA_URLS + NCEI_LANDING_URLS
 
 
 def _parse_float(val: Any) -> float:
@@ -60,7 +72,7 @@ def _parse_date(val: Any) -> Optional[str]:
     if val is None:
         return None
     s = str(val).strip().split(" ")[0].split("T")[0]
-    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%Y/%m/%d", "%m-%d-%Y"):
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%Y/%m/%d", "%m-%d-%Y", "%Y%m%d", "%d-%b-%Y", "%d-%b-%y"):
         try:
             return datetime.strptime(s, fmt).strftime("%Y-%m-%d")
         except ValueError:
@@ -70,20 +82,33 @@ def _parse_date(val: Any) -> Optional[str]:
 
 def _find_col(headers: List[str], patterns: List[str]) -> Optional[str]:
     norm = {h: re.sub(r"[^a-z0-9]+", "_", h.lower()).strip("_") for h in headers}
+    toks_map = {h: set(nh.split("_")) for h, nh in norm.items()}
     for pat in patterns:
         for h, nh in norm.items():
-            if pat in nh:
+            if nh == pat or pat in toks_map[h] or nh.startswith(pat + "_") or nh.endswith("_" + pat):
                 return h
+    for pat in patterns:
+        if len(pat) >= 4:
+            for h, nh in norm.items():
+                if pat in nh:
+                    return h
     return None
 
 
-def _discover_ncei_csv_links(timeout: int = 20, max_depth: int = 4, max_pages: int = 40) -> List[str]:
+def _discover_ncei_csv_links(timeout: int = 20, max_depth: int = 4, max_pages: int = 60) -> List[str]:
     if requests is None:
         return []
-    links: List[str] = []
+    csv_links: List[str] = []
+    zip_links: List[str] = []
     visited: set = set()
-    queue: List[Tuple[str, str, int]] = [(b, b, 0) for b in NCEI_ACCESSION_URLS]
+    queue: List[Tuple[str, str, int]] = (
+        [(u, u, 0) for u in NCEI_DIRECT_DATA_URLS]
+        + [(u, NCEI_ARCHIVE_PREFIX, 0) for u in NCEI_LANDING_URLS]
+    )
     pages_fetched = 0
+    status_counts: Dict[int, int] = {}
+    net_errors = 0
+    skip_segs = {"about", "metadata", "supplemental", "0-metadata", "1-metadata"}
 
     while queue and pages_fetched < max_pages:
         cur_url, root_url, depth = queue.pop(0)
@@ -92,27 +117,53 @@ def _discover_ncei_csv_links(timeout: int = 20, max_depth: int = 4, max_pages: i
         visited.add(cur_url)
         pages_fetched += 1
         try:
-            r = requests.get(cur_url, timeout=timeout)
+            r = requests.get(cur_url, timeout=timeout, headers=HTTP_HEADERS)
+            status_counts[r.status_code] = status_counts.get(r.status_code, 0) + 1
             if r.status_code != 200:
                 continue
+            base = r.url if (r.url.endswith("/") or "/archive/accession/" in r.url) else r.url + "/"
             for href in re.findall(r'href=["\']([^"\']+)["\']', r.text, flags=re.IGNORECASE):
-                if not href or href.startswith(("?", "#", "../", "/")) or href == "..":
+                if (
+                    not href
+                    or href.startswith(("?", "#", "mailto:", "javascript:", "../"))
+                    or href in {"..", "../"}
+                ):
                     continue
-                if href.startswith("http") and not href.startswith(root_url):
-                    continue
-                full_url = urljoin(cur_url if cur_url.endswith("/") else cur_url + "/", href)
-                if full_url.lower().endswith(".csv"):
-                    if full_url not in links:
-                        links.append(full_url)
-                elif href.endswith("/") and depth < max_depth and full_url not in visited:
-                    low = href.lower().strip("/")
-                    if low in {"about", "metadata", "supplemental"}:
+                full_url = urljoin(base, href).split("#")[0].split("?")[0]
+                low_url = full_url.lower()
+                if low_url.endswith(".csv"):
+                    if full_url.startswith(NCEI_ARCHIVE_PREFIX) or full_url.startswith(root_url):
+                        if full_url not in csv_links:
+                            csv_links.append(full_url)
+                elif low_url.endswith(".zip"):
+                    if full_url.startswith(NCEI_ARCHIVE_PREFIX) or full_url.startswith(root_url):
+                        if full_url not in zip_links:
+                            zip_links.append(full_url)
+                elif depth < max_depth and full_url not in visited and full_url.startswith(NCEI_ARCHIVE_PREFIX):
+                    segs = {s.lower() for s in full_url.strip("/").split("/") if s}
+                    if segs & skip_segs:
                         continue
-                    if full_url.startswith(root_url):
-                        queue.append((full_url, root_url, depth + 1))
+                    is_dir = href.endswith("/") or full_url.rstrip("/").endswith("0-data")
+                    if not is_dir:
+                        continue
+                    dir_url = full_url if full_url.endswith("/") else full_url + "/"
+                    if dir_url in visited:
+                        continue
+                    if cur_url.startswith(NCEI_ARCHIVE_PREFIX):
+                        if dir_url.startswith(root_url) and len(dir_url.rstrip("/")) > len(cur_url.rstrip("/")):
+                            queue.append((dir_url, root_url, depth + 1))
+                    else:
+                        # Discovered from /archive/accession/<id> landing page
+                        queue.append((dir_url, dir_url, depth + 1))
         except Exception:
+            net_errors += 1
             continue
-    return links
+
+    print(
+        f"[noaa] probed {pages_fetched} NCEI page(s) -> found {len(csv_links)} csv, {len(zip_links)} zip "
+        f"(statuses={status_counts}, errors={net_errors})"
+    )
+    return csv_links + zip_links
 
 
 def parse_noaa_erie_csvs(csv_paths: List[Path]) -> Dict[str, Any]:
@@ -130,11 +181,11 @@ def parse_noaa_erie_csvs(csv_paths: List[Path]) -> Dict[str, Any]:
             hdr = list(reader.fieldnames)
             c_date = _find_col(hdr, ["date", "sample_date", "utc_date"])
             c_sta = _find_col(hdr, ["station", "site"])
-            c_lat = _find_col(hdr, ["lat"])
-            c_lon = _find_col(hdr, ["lon"])
+            c_lat = _find_col(hdr, ["latitude", "lat_deg", "lat_dd", "lat"])
+            c_lon = _find_col(hdr, ["longitude", "lon_deg", "long_deg", "lon_dd", "lon", "long"])
             c_phy = _find_col(hdr, ["phycocyanin", "extracted_pc", "pc_ug"])
-            c_chl = _find_col(hdr, ["chlorophyll", "extracted_chl", "chl_a"])
-            c_mc = _find_col(hdr, ["microcystin", "particulate_mc", "mc_ug"])
+            c_chl = _find_col(hdr, ["chlorophyll", "extracted_chl", "chl_a", "chla"])
+            c_mc = _find_col(hdr, ["particulate_microcystin", "total_microcystin", "microcystin", "particulate_mc", "mc_ug"])
             c_temp = _find_col(hdr, ["temp"])
             if not all([c_date, c_lat, c_lon]) or not any([c_phy, c_chl, c_mc]):
                 continue
@@ -254,10 +305,25 @@ def ingest_noaa_erie_buoys(
             links = _discover_ncei_csv_links()
             if links and requests is not None:
                 tmp_dl = Path(tempfile.mkdtemp(prefix="noaa_erie_"))
-                for idx, url in enumerate(links[:12]):
+                for idx, url in enumerate(links[:24]):
                     try:
-                        r = requests.get(url, timeout=60)
-                        if r.status_code == 200 and len(r.content) > 256:
+                        r = requests.get(url, timeout=60, headers=HTTP_HEADERS)
+                        if r.status_code != 200 or len(r.content) <= 256:
+                            continue
+                        if url.lower().endswith(".zip"):
+                            zp = tmp_dl / f"ncei_{idx}.zip"
+                            zp.write_bytes(r.content)
+                            try:
+                                with zipfile.ZipFile(zp, "r") as zf:
+                                    for mi, member in enumerate(zf.infolist()):
+                                        if member.is_dir() or not member.filename.lower().endswith(".csv"):
+                                            continue
+                                        out_csv = tmp_dl / f"ncei_{idx}_{mi}.csv"
+                                        out_csv.write_bytes(zf.read(member))
+                                        csv_paths.append(out_csv)
+                            except zipfile.BadZipFile:
+                                continue
+                        else:
                             p = tmp_dl / f"ncei_{idx}.csv"
                             p.write_bytes(r.content)
                             csv_paths.append(p)
