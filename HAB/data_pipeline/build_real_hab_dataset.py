@@ -279,11 +279,12 @@ def _decode_wqsf_bad_mask(wqsf_arr: np.ndarray, var_or_attrs: Any) -> Tuple[np.n
         raw_u = wqsf_arr.astype(np.uint64, copy=False)
     else:
         raw_u = np.nan_to_num(wqsf_arr, nan=0.0).astype(np.uint64)
-    is_land = np.zeros(raw_u.shape, dtype=bool)
+    is_land_raw = np.zeros(raw_u.shape, dtype=bool)
+    is_inland_water = np.zeros(raw_u.shape, dtype=bool)
     is_bad = np.zeros(raw_u.shape, dtype=bool)
 
     if masks_raw is None or len(meanings) == 0:
-        return is_land, is_bad
+        return is_land_raw, is_bad
 
     masks = np.array(masks_raw, dtype=np.uint64)
     bad_tokens = {
@@ -295,13 +296,18 @@ def _decode_wqsf_bad_mask(wqsf_arr: np.ndarray, var_or_attrs: Any) -> Tuple[np.n
         "SATURATED",
         "SNOW_ICE",
     }
+    inland_tokens = {"FRESH_INLAND_WATER", "INLAND_WATER", "WATER"}
     for name, bit in zip(meanings, masks):
         bit_u = np.uint64(int(bit))
         up = str(name).upper()
         if up in ("LAND", "COASTLINE"):
-            is_land |= (raw_u & bit_u) != 0
+            is_land_raw |= (raw_u & bit_u) != 0
+        if up in inland_tokens:
+            is_inland_water |= (raw_u & bit_u) != 0
         if up in bad_tokens:
             is_bad |= (raw_u & bit_u) != 0
+    # ESA OLCI L2 WFR sets BOTH LAND and FRESH_INLAND_WATER over lakes; exclude inland water from land mask
+    is_land = is_land_raw & (~is_inland_water)
     return is_land, is_bad
 
 
@@ -603,6 +609,18 @@ def _extract_olci_day_item(
             dst_lat=dst_lat,
             dst_lon=dst_lon,
         )
+        meanings_str = str(wqsf_attrs.get("flag_meanings", "")).upper()
+        has_inland = any(t in meanings_str for t in ("FRESH_INLAND_WATER", "INLAND_WATER"))
+        in_box = (
+            np.isfinite(src_lat) & np.isfinite(src_lon)
+            & (src_lat >= float(dst_lat.min()) - 0.05) & (src_lat <= float(dst_lat.max()) + 0.05)
+            & (src_lon >= float(dst_lon.min()) - 0.05) & (src_lon <= float(dst_lon.max()) + 0.05)
+        )
+        fin_pct = float(np.mean(np.isfinite(r665[in_box])) * 100.0) if np.any(in_box) else 0.0
+        discovered["diag_inland_flag"] = str(has_inland)
+        discovered["diag_finite_r665_pct"] = f"{fin_pct:.1f}"
+        discovered["diag_land_pct"] = f"{float(np.mean(out_land) * 100.0):.1f}"
+        discovered["diag_clear_pct"] = f"{float(np.mean((~out_bad) & (~out_land)) * 100.0):.1f}"
         return grid_vals, out_land, out_bad, discovered
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -615,35 +633,49 @@ def _extract_s2_day_item(
     dst_lon: np.ndarray,
     sas_mgr: Optional[_SasTokenManager] = None,
     collection: str = "sentinel-2-l2a",
-) -> Tuple[Optional[Dict[str, np.ndarray]], Optional[np.ndarray], Optional[np.ndarray]]:
+) -> Tuple[Optional[Dict[str, np.ndarray]], Optional[np.ndarray], Optional[np.ndarray], Dict[str, str]]:
     """Compute exact Hu (2009) FAI from Sentinel-2 L2A COGs (B04, B08, B11) + SCL cloud/water mask."""
     import rasterio
-    from rasterio.warp import Resampling, reproject, transform_bounds
+    from rasterio.warp import Resampling, reproject
 
     assets = item.assets
     k_b04 = _pick_asset(assets, ["B04", "red"])
     k_b08 = _pick_asset(assets, ["B08", "nir"])
     k_b11 = _pick_asset(assets, ["B11", "swir16"])
     k_scl = _pick_asset(assets, ["SCL", "scl"])
+    discovered = {"b04": str(k_b04), "b08": str(k_b08), "b11": str(k_b11), "scl": str(k_scl)}
     if not all([k_b04, k_b08, k_b11, k_scl]):
-        return None, None, None
+        return None, None, None, discovered
 
     h, w = dst_lat.shape
     min_lon, min_lat, max_lon, max_lat = cfg.bbox
     dst_transform = rasterio.transform.from_bounds(min_lon, min_lat, max_lon, max_lat, w, h)
 
     def _read_to_grid(href: str, is_mask: bool = False) -> np.ndarray:
-        signed_href = sas_mgr.sign(href, collection) if sas_mgr is not None else href
-        dst = np.zeros((h, w), dtype=np.float32)
-        with rasterio.open(signed_href) as src:
-            reproject(
-                source=rasterio.band(src, 1),
-                destination=dst,
-                dst_transform=dst_transform,
-                dst_crs="EPSG:4326",
-                resampling=Resampling.nearest if is_mask else Resampling.bilinear,
-            )
-        return dst
+        last_exc: Optional[Exception] = None
+        for attempt in range(3):
+            signed_href = sas_mgr.sign(href, collection) if sas_mgr is not None else href
+            dst = np.zeros((h, w), dtype=np.float32) if is_mask else np.full((h, w), np.nan, dtype=np.float32)
+            try:
+                with rasterio.open(signed_href) as src:
+                    reproject(
+                        source=rasterio.band(src, 1),
+                        destination=dst,
+                        dst_transform=dst_transform,
+                        dst_crs="EPSG:4326",
+                        resampling=Resampling.nearest if is_mask else Resampling.bilinear,
+                        src_nodata=0 if src.nodata is None else src.nodata,
+                        dst_nodata=0.0 if is_mask else np.nan,
+                    )
+                return dst
+            except Exception as exc:
+                last_exc = exc
+                if sas_mgr is not None and ("403" in str(exc) or "401" in str(exc)):
+                    sas_mgr.get_token(collection, force_refresh=True)
+                if attempt < 2:
+                    time.sleep(1.2 * (attempt + 1))
+        assert last_exc is not None
+        raise last_exc
 
     b04 = _read_to_grid(assets[k_b04].href) * 0.0001
     b08 = _read_to_grid(assets[k_b08].href) * 0.0001
@@ -654,13 +686,19 @@ def _extract_s2_day_item(
     # Note: Sen2Cor routinely classifies dense floating cyanobacteria scums over water as SCL=4 (Vegetation),
     # so is_land votes seasonal water_mask while SCL=4 is NOT masked as bad (true land is masked later by ~water_mask).
     is_land = np.isin(scl, [4, 5])
-    is_bad = np.isin(scl, [0, 1, 2, 3, 5, 7, 8, 9, 10, 11])
+    invalid_refl = (~np.isfinite(b04)) | (~np.isfinite(b08)) | (~np.isfinite(b11))
+    is_bad = np.isin(scl, [0, 1, 2, 3, 5, 7, 8, 9, 10, 11]) | invalid_refl
 
     # Hu (2009) FAI: R_nir - [R_red + (R_swir - R_red) * (842 - 665) / (1610 - 665)]
     lam_factor = (842.0 - 665.0) / (1610.0 - 665.0)
     fai = b08 - (b04 + (b11 - b04) * lam_factor)
     fai = np.where(is_bad, np.nan, fai).astype(np.float32)
-    return {"afai": fai, "ci_cyano": np.clip(fai, 0.0, 0.4), "chl_nn": np.full((h, w), np.nan, dtype=np.float32)}, is_land, is_bad
+    ci_cyano = np.where(is_bad, np.nan, np.clip(fai, 0.0, 0.4)).astype(np.float32)
+    discovered["diag_inland_flag"] = "S2_SCL"
+    discovered["diag_finite_r665_pct"] = f"{float(np.mean(np.isfinite(b04)) * 100.0):.1f}"
+    discovered["diag_land_pct"] = f"{float(np.mean(is_land) * 100.0):.1f}"
+    discovered["diag_clear_pct"] = f"{float(np.mean((~is_bad) & (~is_land)) * 100.0):.1f}"
+    return {"afai": fai, "ci_cyano": ci_cyano, "chl_nn": np.full((h, w), np.nan, dtype=np.float32)}, is_land, is_bad, discovered
 
 
 def _ingest_erie_nccos_tiffs(nccos_dir: Path, days: List[str], cfg: LakeConfig) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -724,7 +762,10 @@ def _bbox_overlap_frac(item_bbox: Any, target_bbox: Tuple[float, float, float, f
 
 
 def _dedup_daily_items(
-    items: List[Any], day_to_idx: Dict[str, int], target_bbox: Tuple[float, float, float, float]
+    items: List[Any],
+    day_to_idx: Dict[str, int],
+    target_bbox: Tuple[float, float, float, float],
+    max_per_day: Optional[int] = None,
 ) -> List[Any]:
     by_day: Dict[str, List[Tuple[float, float, Any]]] = {}
     for it in items:
@@ -738,7 +779,10 @@ def _dedup_daily_items(
     selected: List[Any] = []
     for dt_str in sorted(by_day.keys()):
         cands = sorted(by_day[dt_str], key=lambda x: (x[0], x[1]), reverse=True)
-        keep_n = 1 if cands[0][0] >= 0.85 else min(2, len(cands))
+        if max_per_day is not None:
+            keep_n = min(max_per_day, len(cands))
+        else:
+            keep_n = 1 if cands[0][0] >= 0.85 else min(2, len(cands))
         selected.extend(c[2] for c in cands[:keep_n])
     return selected
 
@@ -760,8 +804,8 @@ def _fetch_lake_satellite_stack(
     afai_stack = np.full((n_days, GRID_SIZE, GRID_SIZE), np.nan, dtype=np.float32)
     chl_stack = np.full((n_days, GRID_SIZE, GRID_SIZE), np.nan, dtype=np.float32)
     cloud_stack = np.ones((n_days, GRID_SIZE, GRID_SIZE), dtype=np.float32)
-    land_votes = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.int32)
-    clear_or_land_votes = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.int32)
+    day_land = np.zeros((n_days, GRID_SIZE, GRID_SIZE), dtype=bool)
+    day_obs = np.zeros((n_days, GRID_SIZE, GRID_SIZE), dtype=bool)
     valid_scene_count = 0
     discovered_assets: Dict[str, str] = {}
 
@@ -787,15 +831,18 @@ def _fetch_lake_satellite_stack(
     dt_range = f"{days[0]}/{days[-1]}"
 
     def _query_and_fill(collection: str) -> None:
-        nonlocal valid_scene_count, discovered_assets, land_votes, clear_or_land_votes
+        nonlocal valid_scene_count, discovered_assets
+        col_max_items = max(max_items_per_year, 1200) if (collection == "sentinel-2-l2a" and max_items_per_year > 100) else max_items_per_year
         search = catalog.search(
             collections=[collection],
             bbox=list(cfg.bbox),
             datetime=dt_range,
-            max_items=max_items_per_year,
+            max_items=col_max_items,
         )
         raw_items = list(search.items())
-        items = _dedup_daily_items(raw_items, day_to_idx, cfg.bbox)
+        items = _dedup_daily_items(
+            raw_items, day_to_idx, cfg.bbox, max_per_day=4 if collection == "sentinel-2-l2a" else None
+        )
         print(
             f"    [stac] {cfg.name} {collection}: found {len(raw_items)} items -> kept {len(items)} after per-day dedup",
             flush=True,
@@ -811,10 +858,10 @@ def _fetch_lake_satellite_stack(
                         item, dst_lat, dst_lon, sas_mgr=sas_mgr, collection=collection, include_extra_bands=include_extra_bands
                     )
                     return dt_str, gvals, is_land, is_bad, disc
-                gvals, is_land, is_bad = _extract_s2_day_item(
+                gvals, is_land, is_bad, disc = _extract_s2_day_item(
                     item, cfg, dst_lat, dst_lon, sas_mgr=sas_mgr, collection=collection
                 )
-                return dt_str, gvals, is_land, is_bad, {}
+                return dt_str, gvals, is_land, is_bad, disc
             except Exception as exc:  # keep long multi-year jobs resilient to single bad granule
                 print(f"    [warn] {cfg.name} {dt_str} ({item.id}): {exc}", flush=True)
                 return dt_str, None, None, None, {}
@@ -830,30 +877,44 @@ def _fetch_lake_satellite_stack(
         else:
             extracted = [_fetch_one(it) for it in items]
 
-        # Deterministic sort by date before merging best clear-sky frame per day
+        # Deterministic sort by date before pixel-level mosaicking of clear observations
         extracted.sort(key=lambda x: x[0])
         for dt_str, gvals, is_land, is_bad, disc in extracted:
             if not dt_str or gvals is None or is_land is None or is_bad is None:
                 continue
             if disc and not discovered_assets:
-                discovered_assets = disc
+                discovered_assets = {k: v for k, v in disc.items() if not k.startswith("diag_")}
+                print(
+                    f"    [diag] {cfg.name} first granule ({dt_str}): inland_flag={disc.get('diag_inland_flag')}, "
+                    f"finite_r665={disc.get('diag_finite_r665_pct')}%, land={disc.get('diag_land_pct')}%, "
+                    f"clear_water={disc.get('diag_clear_pct')}%",
+                    flush=True,
+                )
             di = day_to_idx[dt_str]
             valid_scene_count += 1
-            land_votes += is_land.astype(np.int32)
-            clear_or_land_votes += (is_land | (~is_bad)).astype(np.int32)
-            prev_clear = int(np.sum(cloud_stack[di] < 0.5))
-            cur_clear = int(np.sum(~is_bad))
-            if cur_clear > prev_clear:
-                ci_stack[di] = gvals["ci_cyano"]
-                afai_stack[di] = gvals["afai"]
-                chl_stack[di] = gvals["chl_nn"]
-                cloud_stack[di] = is_bad.astype(np.float32)
+            ci_tile = gvals["ci_cyano"]
+            afai_tile = gvals["afai"]
+            if source == "hybrid" and collection == "sentinel-2-l2a":
+                # Align S2 Hu-FAI scale (0.15) onto OLCI CI_cyano scale (0.035)
+                ci_tile = ci_tile * (0.035 / 0.15)
+                afai_tile = afai_tile * (0.035 / 0.15)
+            new_clear = (~is_bad) & (~is_land) & np.isfinite(ci_tile)
+            fill_px = new_clear & (cloud_stack[di] >= 0.5)
+            if np.any(fill_px):
+                ci_stack[di][fill_px] = ci_tile[fill_px]
+                afai_stack[di][fill_px] = afai_tile[fill_px]
+                chl_stack[di][fill_px] = gvals["chl_nn"][fill_px]
+                cloud_stack[di][fill_px] = 0.0
+            day_land[di] |= is_land
+            day_obs[di] |= (is_land | new_clear)
 
     if source in ("olci", "hybrid"):
         _query_and_fill("sentinel-3-olci-wfr-l2-netcdf")
     if source in ("s2", "hybrid"):
         _query_and_fill("sentinel-2-l2a")
 
+    land_votes = day_land.sum(axis=0).astype(np.int32)
+    clear_or_land_votes = day_obs.sum(axis=0).astype(np.int32)
     if valid_scene_count > 0:
         water_mask = np.where(clear_or_land_votes > 0, (land_votes / np.maximum(1, clear_or_land_votes)) < 0.45, True)
     else:
@@ -918,6 +979,7 @@ def _window_lake_year(
     stride: int = 2,
     min_valid_frames: int = 2,
     bloom_scale: float = 0.035,
+    require_clear_target: bool = False,
 ) -> Dict[str, np.ndarray]:
     ci = year_npz["ci_cyano"]          # (D, 64, 64)
     afai = year_npz["afai"]
@@ -947,6 +1009,8 @@ def _window_lake_year(
         cl_w[:, ~wm] = 1.0
         clear_frac_per_day = np.array([float(np.mean(cl_w[t][wm] < 0.5)) if np.any(wm) else 0.0 for t in range(seq_len)])
         if int(np.sum(clear_frac_per_day >= 0.15)) < min_valid_frames:
+            continue
+        if require_clear_target and clear_frac_per_day[-1] < 0.10:
             continue
 
         surf_w = bloom_norm[start:end, None, :, :]
@@ -1156,9 +1220,12 @@ def build_real_hab_dataset(
 
         if not sanity_check_only:
             fixed_scale = 1.0 if (cfg.name == "erie_west" and erie_nccos_dir) else (0.15 if source == "s2" else 0.035)
+            eff_stride = 1 if source == "s2" else stride
+            req_target = (source == "s2")
             for yr, ydata in loaded_years.items():
                 win = _window_lake_year(
-                    cfg, ydata, static_ctx, intake_val, seq_len=seq_len, stride=stride, bloom_scale=fixed_scale
+                    cfg, ydata, static_ctx, intake_val, seq_len=seq_len, stride=eff_stride,
+                    bloom_scale=fixed_scale, require_clear_target=req_target,
                 )
                 if win:
                     sp = _split_from_year(cfg, yr)

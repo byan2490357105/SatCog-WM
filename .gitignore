@@ -62,3 +62,5 @@ Fire/neural_wm/outputs_*/
 **/data/
 !docs/data/
 !docs/data/*.json
+HAB/sathab_realts_v1/
+HAB/sathab_probe_*/
