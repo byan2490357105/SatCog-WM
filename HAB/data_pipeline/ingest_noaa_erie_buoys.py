@@ -45,14 +45,12 @@ NCEI_DIRECT_DATA_URLS = [
     "https://www.ncei.noaa.gov/data/oceans/archive/arc0204/0254720/1.1/data/0-data/",  # 2020-2021 GLERL/CIGLR
     "https://www.ncei.noaa.gov/data/oceans/archive/arc0135/0187718/2.2/data/0-data/",  # 2012-2018 GLERL/CIGLR
 ]
-NCEI_LANDING_URLS = [
-    "https://www.ncei.noaa.gov/archive/accession/0276941",  # 2013-2024 Lake Erie microcystin/chl/water quality
-    "https://www.ncei.noaa.gov/archive/accession/0276355",  # 2021 small-boat transect
-    "https://www.ncei.noaa.gov/archive/accession/0254720",
-    "https://www.ncei.noaa.gov/archive/accession/0209116",
+NCEI_METADATA_XML_URLS = [
+    "https://www.ncei.noaa.gov/access/metadata/landing-page/bin/iso?id=gov.noaa.nodc:0276941&view=xml",  # 2013-2024 Lake Erie
+    "https://www.ncei.noaa.gov/access/metadata/landing-page/bin/iso?id=gov.noaa.nodc:GLERL-CIGLR-HAB-LakeErie-water-qual&view=xml",
 ]
 NCEI_ARCHIVE_PREFIX = "https://www.ncei.noaa.gov/data/oceans/archive/"
-NCEI_ACCESSION_URLS = NCEI_DIRECT_DATA_URLS + NCEI_LANDING_URLS
+NCEI_ACCESSION_URLS = NCEI_DIRECT_DATA_URLS + NCEI_METADATA_XML_URLS
 
 
 def _parse_float(val: Any) -> float:
@@ -95,7 +93,7 @@ def _find_col(headers: List[str], patterns: List[str]) -> Optional[str]:
     return None
 
 
-def _discover_ncei_csv_links(timeout: int = 20, max_depth: int = 4, max_pages: int = 60) -> List[str]:
+def _discover_ncei_csv_links(timeout: int = 12, max_depth: int = 4, max_pages: int = 60) -> List[str]:
     if requests is None:
         return []
     csv_links: List[str] = []
@@ -103,7 +101,7 @@ def _discover_ncei_csv_links(timeout: int = 20, max_depth: int = 4, max_pages: i
     visited: set = set()
     queue: List[Tuple[str, str, int]] = (
         [(u, u, 0) for u in NCEI_DIRECT_DATA_URLS]
-        + [(u, NCEI_ARCHIVE_PREFIX, 0) for u in NCEI_LANDING_URLS]
+        + [(u, NCEI_ARCHIVE_PREFIX, 0) for u in NCEI_METADATA_XML_URLS]
     )
     pages_fetched = 0
     status_counts: Dict[int, int] = {}
@@ -121,6 +119,27 @@ def _discover_ncei_csv_links(timeout: int = 20, max_depth: int = 4, max_pages: i
             status_counts[r.status_code] = status_counts.get(r.status_code, 0) + 1
             if r.status_code != 200:
                 continue
+            is_xml = ("view=xml" in cur_url) or r.text.lstrip().startswith("<?xml")
+            if is_xml:
+                raw_urls = re.findall(r'https?://www\.ncei\.noaa\.gov/data/oceans/archive/[^\s<>"\']+', r.text)
+                for u in raw_urls:
+                    clean_u = u.split("#")[0].split("?")[0]
+                    low_u = clean_u.lower()
+                    if low_u.endswith(".csv"):
+                        if clean_u not in csv_links:
+                            csv_links.append(clean_u)
+                    elif low_u.endswith(".zip"):
+                        if clean_u not in zip_links:
+                            zip_links.append(clean_u)
+                    else:
+                        segs = {s.lower() for s in clean_u.strip("/").split("/") if s}
+                        if segs & skip_segs:
+                            continue
+                        dir_u = clean_u if clean_u.endswith("/") else clean_u + "/"
+                        if dir_u not in visited and depth < max_depth:
+                            queue.append((dir_u, dir_u, depth + 1))
+                continue
+
             base = r.url if (r.url.endswith("/") or "/archive/accession/" in r.url) else r.url + "/"
             for href in re.findall(r'href=["\']([^"\']+)["\']', r.text, flags=re.IGNORECASE):
                 if (
@@ -271,8 +290,12 @@ def parse_noaa_erie_csvs(csv_paths: List[Path]) -> Dict[str, Any]:
     probe_chl[:, 0][nz_chl] /= cnt_chl[nz_chl]
     probe_mc[:, 0][nz_mc] /= cnt_mc[nz_mc]
 
-    # Unified cyano subsurface proxy: prefer phycocyanin (even if 0.0), fallback to chlorophyll-a
-    probe_vals = np.where(cnt_phy[:, None, :, :] > 0, probe_phy, probe_chl).astype(np.float32)
+    # Unified cyano subsurface proxy: prefer phycocyanin, fallback to chlorophyll-a, then microcystin
+    probe_vals = np.where(
+        cnt_phy[:, None, :, :] > 0,
+        probe_phy,
+        np.where(cnt_chl[:, None, :, :] > 0, probe_chl, probe_mc),
+    ).astype(np.float32)
 
     return {
         "dates": np.array(dates),
