@@ -42,6 +42,13 @@ from hydro_buoyancy_solver import (
 from model import OnnxHABStepWrapper, SatHABJEPALoss, SatHABJEPAWorldModel, select_top_k_probes
 
 
+def _atomic_torch_save(obj: Any, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
 def _atomic_json_save(obj: Any, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -104,16 +111,19 @@ def train_paired_causal_wm(
     tr_idx = np.arange(0, n_train)
     va_idx = np.arange(n_train, n_pairs) if n_pairs > n_train else np.arange(0, n_train)
 
+    pin_mem = (device.type == "cuda")
     tr_ds = SatHABPairedPhysicsDataset(str(paired_npz), pair_indices=tr_idx)
     va_ds = SatHABPairedPhysicsDataset(str(paired_npz), pair_indices=va_idx)
-    tr_loader = DataLoader(tr_ds, batch_size=batch_size, shuffle=True)
-    va_loader = DataLoader(va_ds, batch_size=batch_size, shuffle=False)
+    tr_loader = DataLoader(tr_ds, batch_size=batch_size, shuffle=True, pin_memory=pin_mem)
+    va_loader = DataLoader(va_ds, batch_size=batch_size, shuffle=False, pin_memory=pin_mem)
 
     if resume and ckpt_pt.exists() and train_rep.exists():
         model.load_state_dict(torch.load(ckpt_pt, map_location=device, weights_only=True))
         return model, json.loads(train_rep.read_text(encoding="utf-8"))
 
     opt = torch.optim.AdamW(model.parameters(), lr=4e-4, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
+    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
     loss_fn = SatHABJEPALoss()
     best_ite = 1e9
     best_stats: Dict[str, float] = {}
@@ -131,48 +141,51 @@ def train_paired_causal_wm(
             met_c = batch["met_ctrl"].to(device)
             surf_c = batch["surf_ctrl"].to(device)
             sub_c = batch["sub_ctrl"].to(device)
+            fai_t = batch["obs_fai_trt"].to(device)
+            wst_t = batch["obs_wst_trt"].to(device)
+            cld_t = batch["cloud_trt"].to(device)
+            act_t = batch["action_trt"].to(device)
+            met_t = batch["met_trt"].to(device)
+            surf_t = batch["surf_trt"].to(device)
 
-            # Train SparsePointToFieldAssimilator on 50% of batches with realistic column probes + 10% biofouling spikes
-            p_vals = torch.zeros_like(surf_c)
-            p_mask = torch.zeros_like(surf_c)
-            if torch.rand(1).item() < 0.50:
-                wm_b = sc[:, 0:1] > 0.5
-                col_gt = torch.clamp(0.55 * surf_c + 0.65 * sub_c, 0.0, 1.0)
-                for bi in range(sc.shape[0]):
-                    idx = torch.nonzero(wm_b[bi, 0], as_tuple=False)
-                    if len(idx) > 0:
-                        k = min(len(idx), int(torch.randint(1, 4, (1,)).item()))
-                        chosen = idx[torch.randperm(len(idx), device=device)[:k]]
-                        for ti in range(surf_c.shape[1]):
-                            p_mask[bi, ti, 0, chosen[:, 0], chosen[:, 1]] = 1.0
-                            vals = col_gt[bi, ti, 0, chosen[:, 0], chosen[:, 1]]
-                            if torch.rand(1).item() < 0.10:
-                                vals = torch.clamp(vals + 0.45, 0.0, 1.5)
-                            p_vals[bi, ti, 0, chosen[:, 0], chosen[:, 1]] = vals
+            # Vectorized SparsePointToFieldAssimilator sampling on 50% of batches + 10% biofouling spikes
+            b_sz, t_sz, _, h_sz, w_sz = surf_c.shape
+            wm_b = sc[:, 0:1] > 0.5
+            col_gt = torch.clamp(0.55 * surf_c + 0.65 * sub_c, 0.0, 1.0)
+            cand_scores = torch.rand((b_sz, 1, h_sz, w_sz), device=device) * wm_b.float() - (~wm_b).float() * 2.0
+            top_v, top_i = torch.topk(cand_scores.flatten(2), k=3, dim=-1)  # (B, 1, 3)
+            k_b = torch.randint(1, 4, (b_sz, 1, 1), device=device)
+            ranks = torch.arange(3, device=device).view(1, 1, 3)
+            active_b = torch.rand((b_sz, 1, 1), device=device) < 0.50
+            sel = ((ranks < k_b) & (top_v > 0.0) & active_b).float()
+            pm_2d = torch.zeros((b_sz, 1, h_sz * w_sz), device=device, dtype=surf_c.dtype)
+            pm_2d.scatter_(2, top_i, sel)
+            p_mask = pm_2d.view(b_sz, 1, 1, h_sz, w_sz).expand(-1, t_sz, -1, -1, -1)
+            spike = (torch.rand((b_sz, t_sz, 1, h_sz, w_sz), device=device) < 0.10).float() * 0.45
+            p_vals = torch.clamp(col_gt + spike, 0.0, 1.5) * p_mask
 
             opt.zero_grad(set_to_none=True)
-            out_c = model.forward_sequence(
-                sc, fai_c, wst_c, cld_c, act_c, met_c, probe_vals_seq=p_vals, probe_mask_seq=p_mask
-            )
-            loss_c, _ = loss_fn(out_c, surf_c, sub_c, cld_c, sc[:, 0:1], has_sub, met_seq=met_c)
+            with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
+                out_c = model.forward_sequence(
+                    sc, fai_c, wst_c, cld_c, act_c, met_c, probe_vals_seq=p_vals, probe_mask_seq=p_mask
+                )
+                pred_c_ol = rollout_open_loop_train(model, sc, fai_c, wst_c, cld_c, act_c, met_c)
+                pred_t_ol = rollout_open_loop_train(model, sc, fai_t, wst_t, cld_t, act_t, met_t)
 
-            pred_c_ol = rollout_open_loop_train(
-                model, sc, batch["obs_fai_ctrl"].to(device), batch["obs_wst_ctrl"].to(device),
-                batch["cloud_ctrl"].to(device), batch["action_ctrl"].to(device), batch["met_ctrl"].to(device),
-            )
-            pred_t_ol = rollout_open_loop_train(
-                model, sc, batch["obs_fai_trt"].to(device), batch["obs_wst_trt"].to(device),
-                batch["cloud_trt"].to(device), batch["action_trt"].to(device), batch["met_trt"].to(device),
-            )
-            gt_ite = (batch["surf_ctrl"][:, 2:].to(device) - batch["surf_trt"][:, 2:].to(device))
-            pred_ite = pred_c_ol - pred_t_ol
-            ite_loss = F.smooth_l1_loss(pred_ite, gt_ite)
-            mono_loss = loss_fn.counterfactual_monotonicity_loss(pred_c_ol, pred_t_ol, iv.unsqueeze(1).unsqueeze(1))
+            loss_c, _ = loss_fn(out_c, surf_c, sub_c, cld_c, sc[:, 0:1], has_sub, met_seq=met_c)
+            pred_c_ol_f = pred_c_ol.float()
+            pred_t_ol_f = pred_t_ol.float()
+            gt_ite = (surf_c[:, 2:] - surf_t[:, 2:]).float()
+            ite_loss = F.smooth_l1_loss(pred_c_ol_f - pred_t_ol_f, gt_ite)
+            mono_loss = loss_fn.counterfactual_monotonicity_loss(pred_c_ol_f, pred_t_ol_f, iv.float().unsqueeze(1).unsqueeze(1))
 
             total = loss_c + 1.4 * ite_loss + 0.5 * mono_loss
-            total.backward()
+            scaler.scale(total).backward()
+            scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
+            scaler.step(opt)
+            scaler.update()
+        sched.step()
 
         # Validation ITE & monotonicity
         model.eval()
@@ -180,23 +193,24 @@ def train_paired_causal_wm(
         with torch.no_grad():
             for batch in va_loader:
                 sc = batch["static_ctx"].to(device)
-                pc = rollout_open_loop_train(
-                    model, sc, batch["obs_fai_ctrl"].to(device), batch["obs_wst_ctrl"].to(device),
-                    batch["cloud_ctrl"].to(device), batch["action_ctrl"].to(device), batch["met_ctrl"].to(device),
-                )
-                pt = rollout_open_loop_train(
-                    model, sc, batch["obs_fai_trt"].to(device), batch["obs_wst_trt"].to(device),
-                    batch["cloud_trt"].to(device), batch["action_trt"].to(device), batch["met_trt"].to(device),
-                )
-                gt_ite = (batch["surf_ctrl"][:, 2:].to(device) - batch["surf_trt"][:, 2:].to(device))
-                ite_errs.append(float(F.l1_loss(pc - pt, gt_ite).item()))
-                viols.append(float((F.relu(pt - pc) > 0.02).float().mean().item() * 100.0))
+                with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
+                    pc = rollout_open_loop_train(
+                        model, sc, batch["obs_fai_ctrl"].to(device), batch["obs_wst_ctrl"].to(device),
+                        batch["cloud_ctrl"].to(device), batch["action_ctrl"].to(device), batch["met_ctrl"].to(device),
+                    )
+                    pt = rollout_open_loop_train(
+                        model, sc, batch["obs_fai_trt"].to(device), batch["obs_wst_trt"].to(device),
+                        batch["cloud_trt"].to(device), batch["action_trt"].to(device), batch["met_trt"].to(device),
+                    )
+                gt_ite = (batch["surf_ctrl"][:, 2:].to(device) - batch["surf_trt"][:, 2:].to(device)).float()
+                ite_errs.append(float(F.l1_loss(pc.float() - pt.float(), gt_ite).item()))
+                viols.append(float((F.relu(pt.float() - pc.float()) > 0.02).float().mean().item() * 100.0))
         val_ite = float(np.mean(ite_errs))
         val_viol = float(np.mean(viols))
         if val_ite <= best_ite:
             best_ite = val_ite
             best_stats = {"val_ite_mae": round(val_ite, 5), "monotonicity_violation_pct": round(val_viol, 3)}
-            torch.save(model.state_dict(), ckpt_pt)
+            _atomic_torch_save(model.state_dict(), ckpt_pt)
         if ep == 1 or ep % 5 == 0 or ep == epochs:
             print(f"  [causal ep={ep}/{epochs}] val_ITE_MAE={val_ite:.5f}, mono_viol={val_viol:.2f}%")
 
@@ -460,6 +474,7 @@ def evaluate_7_strategies(
                     prev_mu_p, prev_lv_p = None, None
                     deployed = False
                     wakeups = 0
+                    probe_rounds = 0
                     probes_used = 0
                     bio_alerts = 0
                     false_dispatch = 0
@@ -509,7 +524,8 @@ def evaluate_7_strategies(
                                     dl_bytes_tot += 1640
                                     met_roll = met_t.unsqueeze(1).repeat(1, 8, 1)
 
-                                    if strat == "MaxVar-Active-SatHAB (K=2)":
+                                    if strat == "MaxVar-Active-SatHAB (K=2)" and probe_rounds < 2:
+                                        probe_rounds += 1
                                         _, std_m = model.compute_decision_aware_voi_map(z_t, lv_t, sc_t, iv_t, met_t, h, s32)
                                         p_mask, _ = select_top_k_probes(std_m, sc_t[:, 0:1], k=2, min_sep_cells=6)
                                         probes_used += 2
@@ -522,7 +538,8 @@ def evaluate_7_strategies(
                                         z_t, lv_t, b_score = model.assimilate_sparse_probes(z_t, lv_t, sc_t, s16, p_vals, p_mask, p_col, p_std)
                                         if float(b_score.max().item()) > 2.5:
                                             bio_alerts += 1
-                                    elif strat == "Decision-Aware-VoI-SatHAB (Ours)":
+                                    elif strat == "Decision-Aware-VoI-SatHAB (Ours)" and probe_rounds < 2:
+                                        probe_rounds += 1
                                         ranked_evsi, _, _ = model.compute_counterfactual_evsi(
                                             h, z_t, lv_t, sc_t, iv_t, cand_actions, met_roll, top_m=5, n_samples=4
                                         )
@@ -627,8 +644,11 @@ def main() -> None:
     ours_only = ["Decision-Aware-VoI-SatHAB (Ours)"]
     pareto_sweep = []
     for delta in (0.15, 0.35, 0.70, 1.50):
-        st = evaluate_7_strategies(model, device, surprise_thresh=delta, only_strategies=ours_only)
-        ours = st["Decision-Aware-VoI-SatHAB (Ours)"]
+        if abs(delta - 0.35) < 1e-6 and "Decision-Aware-VoI-SatHAB (Ours)" in strategies:
+            ours = strategies["Decision-Aware-VoI-SatHAB (Ours)"]
+        else:
+            st = evaluate_7_strategies(model, device, surprise_thresh=delta, only_strategies=ours_only)
+            ours = st["Decision-Aware-VoI-SatHAB (Ours)"]
         pareto_sweep.append({"delta": delta, **ours})
 
     stress = {

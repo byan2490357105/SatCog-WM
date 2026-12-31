@@ -233,11 +233,13 @@ class VerticalBuoyancyAdvectionTransition(nn.Module):
         v_sub = 0.09 * torch.tanh(self.vel_sub_head(vel_in))
 
         grid = self._base_grid(hh, ww, z_prev)
+        grid_surf = (grid - v_surf.permute(0, 2, 3, 1)).to(dtype=z_surf_ex.dtype)
+        grid_sub = (grid - v_sub.permute(0, 2, 3, 1)).to(dtype=z_sub_ex.dtype)
         z_surf_adv = F.grid_sample(
-            z_surf_ex, grid - v_surf.permute(0, 2, 3, 1), mode="bilinear", padding_mode="border", align_corners=True
+            z_surf_ex, grid_surf, mode="bilinear", padding_mode="border", align_corners=True
         )
         z_sub_adv = F.grid_sample(
-            z_sub_ex, grid - v_sub.permute(0, 2, 3, 1), mode="bilinear", padding_mode="border", align_corners=True
+            z_sub_ex, grid_sub, mode="bilinear", padding_mode="border", align_corners=True
         )
 
         # 3. Skimmer harvesting sink attenuates surface & shallow subsurface compartments
@@ -538,7 +540,7 @@ class SatHABJEPAWorldModel(nn.Module):
         # Grid row + is south (-v_north), col + is east (+u_east); upstream is +wind in grid_sample source coords
         shift_x = (0.35 * u_norm).view(b, 1, 1, 1)
         shift_y = (-0.35 * v_norm).view(b, 1, 1, 1)
-        upstream_g = torch.cat([base_g[..., 0:1] + shift_x, base_g[..., 1:2] + shift_y], dim=-1)
+        upstream_g = torch.cat([base_g[..., 0:1] + shift_x, base_g[..., 1:2] + shift_y], dim=-1).to(dtype=iv_norm.dtype)
         iv_up = F.grid_sample(iv_norm, upstream_g, mode="bilinear", padding_mode="zeros", align_corners=True)
         corridor = F.avg_pool2d(torch.clamp(iv_norm + 0.85 * iv_up, 0.0, 1.5), kernel_size=7, stride=1, padding=3)
 
@@ -879,84 +881,101 @@ class SatHABJEPALoss(nn.Module):
         has_sub_gt: Optional[torch.Tensor] = None,  # (B,) 1=physics sim with B_sub GT, 0=real sat
         met_seq: Optional[torch.Tensor] = None,     # (B, T, 7) enables cross-regime mass conservation
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
-        wm = water_mask.unsqueeze(1).expand_as(surf_gt)
-        clear_m = (1.0 - cloud_mask) * wm
-        clear_den = clear_m.sum() + 1e-6
+        with torch.amp.autocast(device_type=surf_gt.device.type, enabled=False):
+            surf_gt = surf_gt.float()
+            sub_gt = sub_gt.float()
+            cloud_mask = cloud_mask.float()
+            water_mask = water_mask.float()
+            if met_seq is not None:
+                met_seq = met_seq.float()
+            surf_logits = out["surf_logits"].float()
+            surf_conc_logits = out["surf_conc_logits"].float()
+            sub_conc_logits = out["sub_conc_logits"].float()
+            fai_preds = out["fai_preds"].float()
+            mu_post_all = out["mu_post"].float()
+            lv_post_all = out["logvar_post"].float()
+            mu_prior_all = out["mu_prior"].float()
+            lv_prior_all = out["logvar_prior"].float()
+            obs_vis = out["obs_vis"].float()
 
-        surf_bin = (surf_gt > self.bloom_thresh).float()
-        bce_map = F.binary_cross_entropy_with_logits(out["surf_logits"], surf_bin, reduction="none")
-        bce_surf = (bce_map * clear_m).sum() / clear_den
-        dice_surf = self._masked_dice(out["surf_logits"], surf_bin, clear_m)
+            wm = water_mask.unsqueeze(1).expand_as(surf_gt)
+            clear_m = (1.0 - cloud_mask) * wm
+            clear_den = clear_m.sum() + 1e-6
 
-        surf_pred = torch.sigmoid(out["surf_conc_logits"])
-        l1_surf = (F.smooth_l1_loss(surf_pred, torch.clamp(surf_gt, 0.0, 1.0), reduction="none") * clear_m).sum() / clear_den
+            surf_bin = (surf_gt > self.bloom_thresh).float()
+            bce_map = F.binary_cross_entropy_with_logits(surf_logits, surf_bin, reduction="none")
+            bce_surf = (bce_map * clear_m).sum() / clear_den
+            dice_surf = self._masked_dice(surf_logits, surf_bin, clear_m)
 
-        sub_pred = torch.sigmoid(out["sub_conc_logits"])
-        # Optional subsurface supervision (active ONLY when true B_sub exists, i.e., physics sim)
-        if has_sub_gt is not None and bool(has_sub_gt.any()):
-            sub_w = has_sub_gt.float().view(-1, 1, 1, 1, 1) * wm
-            sub_loss = (
-                F.smooth_l1_loss(sub_pred, torch.clamp(sub_gt, 0.0, 1.0), reduction="none") * sub_w
-            ).sum() / (sub_w.sum() + 1e-6)
-        else:
-            sub_loss = torch.zeros((), device=surf_gt.device, dtype=surf_gt.dtype)
+            surf_pred = torch.sigmoid(surf_conc_logits)
+            l1_surf = (F.smooth_l1_loss(surf_pred, torch.clamp(surf_gt, 0.0, 1.0), reduction="none") * clear_m).sum() / clear_den
 
-        # Cross-regime mass conservation self-supervision: wind-drop surfacing must draw from latent B_sub
-        mass_cons_loss = torch.zeros((), device=surf_gt.device, dtype=surf_gt.dtype)
-        if met_seq is not None and surf_pred.shape[1] > 1:
-            wd_mask = (met_seq[:, 1:, 5] > 0.15).float().view(surf_pred.shape[0], surf_pred.shape[1] - 1, 1, 1, 1)
-            if bool((wd_mask > 0.0).any()):
-                surf_jump = F.relu(surf_pred[:, 1:] - surf_pred[:, :-1])
-                excess_surfacing = (F.relu(surf_jump - sub_pred[:, :-1]) * wm[:, 1:]).mean(dim=(2, 3, 4), keepdim=True)
-                col_prev = (surf_pred[:, :-1] + sub_pred[:, :-1]) * wm[:, :-1]
-                col_curr = (surf_pred[:, 1:] + sub_pred[:, 1:]) * wm[:, 1:]
-                col_drift = torch.abs(col_curr.mean(dim=(2, 3, 4), keepdim=True) - col_prev.mean(dim=(2, 3, 4), keepdim=True))
-                mass_cons_loss = ((excess_surfacing + 0.5 * col_drift) * wd_mask).sum() / (wd_mask.sum() + 1e-6)
+            sub_pred = torch.sigmoid(sub_conc_logits)
+            # Optional subsurface supervision (active ONLY when true B_sub exists, i.e., physics sim)
+            if has_sub_gt is not None and bool(has_sub_gt.any()):
+                sub_w = has_sub_gt.float().view(-1, 1, 1, 1, 1) * wm
+                sub_loss = (
+                    F.smooth_l1_loss(sub_pred, torch.clamp(sub_gt, 0.0, 1.0), reduction="none") * sub_w
+                ).sum() / (sub_w.sum() + 1e-6)
+            else:
+                sub_loss = torch.zeros((), device=surf_gt.device, dtype=torch.float32)
 
-        # Coarse 16x16 FAI self-supervised consistency (masked average excludes cloud-edge zeros)
-        cm_flat = clear_m.flatten(0, 1)
-        sg_flat = torch.clamp(surf_gt, 0.0, 1.0).flatten(0, 1)
-        fai_gt_16 = (F.avg_pool2d(sg_flat * cm_flat, 4, 4) / (F.avg_pool2d(cm_flat, 4, 4) + 1e-6)).view_as(out["fai_preds"])
-        vis_16 = out["obs_vis"]
-        fai_mse = (((out["fai_preds"] - fai_gt_16) ** 2) * vis_16).sum() / (vis_16.sum() + 1e-6)
+            # Cross-regime mass conservation self-supervision: wind-drop surfacing must draw from latent B_sub
+            mass_cons_loss = torch.zeros((), device=surf_gt.device, dtype=torch.float32)
+            if met_seq is not None and surf_pred.shape[1] > 1:
+                wd_mask = (met_seq[:, 1:, 5] > 0.15).float().view(surf_pred.shape[0], surf_pred.shape[1] - 1, 1, 1, 1)
+                if bool((wd_mask > 0.0).any()):
+                    surf_jump = F.relu(surf_pred[:, 1:] - surf_pred[:, :-1])
+                    excess_surfacing = (F.relu(surf_jump - sub_pred[:, :-1]) * wm[:, 1:]).mean(dim=(2, 3, 4), keepdim=True)
+                    col_prev = (surf_pred[:, :-1] + sub_pred[:, :-1]) * wm[:, :-1]
+                    col_curr = (surf_pred[:, 1:] + sub_pred[:, 1:]) * wm[:, 1:]
+                    col_drift = torch.abs(col_curr.mean(dim=(2, 3, 4), keepdim=True) - col_prev.mean(dim=(2, 3, 4), keepdim=True))
+                    mass_cons_loss = ((excess_surfacing + 0.5 * col_drift) * wd_mask).sum() / (wd_mask.sum() + 1e-6)
 
-        # DreamerV3-style KL balancing over t >= 1
-        if out["mu_post"].shape[1] > 1:
-            mu_q, lv_q = out["mu_post"][:, 1:], out["logvar_post"][:, 1:]
-            mu_p, lv_p = out["mu_prior"][:, 1:], out["logvar_prior"][:, 1:]
-            kl_dyn = self._kl_diag(mu_q.detach(), lv_q.detach(), mu_p, lv_p)
-            kl_rep = self._kl_diag(mu_q, lv_q, mu_p.detach(), lv_p.detach())
-            kl_bal = 0.8 * kl_dyn + 0.2 * kl_rep
-            vis_k = out["obs_vis"][:, 1:]
-            kl_frame = (kl_bal * vis_k).sum(dim=(2, 3, 4)) / (vis_k.sum(dim=(2, 3, 4)) * kl_bal.shape[2] + 1e-6)
-            kl_loss = torch.clamp(kl_frame, min=self.free_bits).mean()
-        else:
-            kl_loss = torch.zeros((), device=surf_gt.device, dtype=surf_gt.dtype)
+            # Coarse 16x16 FAI self-supervised consistency (masked average excludes cloud-edge zeros)
+            cm_flat = clear_m.flatten(0, 1)
+            sg_flat = torch.clamp(surf_gt, 0.0, 1.0).flatten(0, 1)
+            fai_gt_16 = (F.avg_pool2d(sg_flat * cm_flat, 4, 4) / (F.avg_pool2d(cm_flat, 4, 4) + 1e-6)).view_as(fai_preds)
+            vis_16 = obs_vis
+            fai_mse = (((fai_preds - fai_gt_16) ** 2) * vis_16).sum() / (vis_16.sum() + 1e-6)
 
-        ov_loss = torch.zeros((), device=surf_gt.device, dtype=surf_gt.dtype)
-        if "overshoot_pred" in out:
-            ov_vis = out["overshoot_vis"]
-            ov_err = F.smooth_l1_loss(out["overshoot_pred"], out["overshoot_target"], reduction="none")
-            ov_loss = (ov_err * ov_vis).sum() / (ov_vis.sum() * ov_err.shape[2] + 1e-6)
+            # DreamerV3-style KL balancing over t >= 1
+            if mu_post_all.shape[1] > 1:
+                mu_q, lv_q = mu_post_all[:, 1:], lv_post_all[:, 1:]
+                mu_p, lv_p = mu_prior_all[:, 1:], lv_prior_all[:, 1:]
+                kl_dyn = self._kl_diag(mu_q.detach(), lv_q.detach(), mu_p, lv_p)
+                kl_rep = self._kl_diag(mu_q, lv_q, mu_p.detach(), lv_p.detach())
+                kl_bal = 0.8 * kl_dyn + 0.2 * kl_rep
+                vis_k = obs_vis[:, 1:]
+                kl_frame = (kl_bal * vis_k).sum(dim=(2, 3, 4)) / (vis_k.sum(dim=(2, 3, 4)) * kl_bal.shape[2] + 1e-6)
+                kl_loss = torch.clamp(kl_frame, min=self.free_bits).mean()
+            else:
+                kl_loss = torch.zeros((), device=surf_gt.device, dtype=torch.float32)
 
-        total = (
-            (bce_surf + 0.7 * dice_surf)
-            + 1.5 * l1_surf
-            + 1.2 * sub_loss
-            + 0.25 * fai_mse
-            + 0.25 * mass_cons_loss
-            + self.kl_weight * kl_loss
-            + 0.15 * ov_loss
-        )
-        return total, {
-            "loss_total": float(total.item()),
-            "loss_surf_seg": float((bce_surf + 0.7 * dice_surf).item()),
-            "loss_surf_l1": float(l1_surf.item()),
-            "loss_sub": float(sub_loss.item()),
-            "loss_mass_cons": float(mass_cons_loss.item()),
-            "loss_kl": float(kl_loss.item()),
-            "loss_overshoot": float(ov_loss.item()),
-        }
+            ov_loss = torch.zeros((), device=surf_gt.device, dtype=torch.float32)
+            if "overshoot_pred" in out:
+                ov_vis = out["overshoot_vis"].float()
+                ov_err = F.smooth_l1_loss(out["overshoot_pred"].float(), out["overshoot_target"].float(), reduction="none")
+                ov_loss = (ov_err * ov_vis).sum() / (ov_vis.sum() * ov_err.shape[2] + 1e-6)
+
+            total = (
+                (bce_surf + 0.7 * dice_surf)
+                + 1.5 * l1_surf
+                + 1.2 * sub_loss
+                + 0.25 * fai_mse
+                + 0.25 * mass_cons_loss
+                + self.kl_weight * kl_loss
+                + 0.15 * ov_loss
+            )
+            return total, {
+                "loss_total": float(total.item()),
+                "loss_surf_seg": float((bce_surf + 0.7 * dice_surf).item()),
+                "loss_surf_l1": float(l1_surf.item()),
+                "loss_sub": float(sub_loss.item()),
+                "loss_mass_cons": float(mass_cons_loss.item()),
+                "loss_kl": float(kl_loss.item()),
+                "loss_overshoot": float(ov_loss.item()),
+            }
 
 
 class OnnxHABStepWrapper(nn.Module):

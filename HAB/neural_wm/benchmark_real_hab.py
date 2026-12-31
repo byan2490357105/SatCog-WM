@@ -350,24 +350,23 @@ def sample_training_sparse_probes(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Sample 1-4 real clear-pixel point probes (preferentially inside artificially blinded gaps)."""
     b, t, _, h, w = surf_gt.shape
-    p_vals = torch.zeros_like(surf_gt)
-    p_mask = torch.zeros_like(surf_gt)
+    dev = surf_gt.device
     blind_clear = (cloud_aug > 0.5) & (cloud_mask < 0.5) & (water_mask.unsqueeze(1) > 0.5)
     fallback_clear = (cloud_mask < 0.5) & (water_mask.unsqueeze(1) > 0.5)
-    for bi in range(b):
-        if torch.rand(1).item() >= prob:
-            continue
-        for ti in range(t):
-            idx = torch.nonzero(blind_clear[bi, ti, 0], as_tuple=False)
-            if len(idx) == 0:
-                idx = torch.nonzero(fallback_clear[bi, ti, 0], as_tuple=False)
-            if len(idx) == 0:
-                continue
-            k = min(len(idx), int(torch.randint(1, 5, (1,)).item()))
-            perm = torch.randperm(len(idx), device=idx.device)[:k]
-            chosen = idx[perm]
-            p_mask[bi, ti, 0, chosen[:, 0], chosen[:, 1]] = 1.0
-            p_vals[bi, ti, 0, chosen[:, 0], chosen[:, 1]] = surf_gt[bi, ti, 0, chosen[:, 0], chosen[:, 1]]
+    has_blind = blind_clear.flatten(2).any(dim=-1, keepdim=True).view(b, t, 1, 1, 1)
+    cand = torch.where(has_blind, blind_clear, fallback_clear)
+
+    scores = torch.rand((b, t, 1, h, w), device=dev) * cand.float() - (~cand).float() * 2.0
+    top_vals, top_idx = torch.topk(scores.flatten(2), k=4, dim=-1)  # (B, T, 4)
+    k_bt = torch.randint(1, 5, (b, t, 1), device=dev)
+    ranks = torch.arange(4, device=dev).view(1, 1, 4)
+    active_b = (torch.rand((b, 1, 1), device=dev) < prob)
+    sel_valid = ((ranks < k_bt) & (top_vals > 0.0) & active_b).float()
+
+    p_mask = torch.zeros((b, t, h * w), device=dev, dtype=surf_gt.dtype)
+    p_mask.scatter_(2, top_idx, sel_valid)
+    p_mask = p_mask.view(b, t, 1, h, w)
+    p_vals = surf_gt * p_mask
     return p_vals, p_mask
 
 
@@ -393,17 +392,24 @@ def compute_baseline_loss(
     water_mask: torch.Tensor,
     bloom_thresh: float = 0.14,
 ) -> torch.Tensor:
-    wm = water_mask.unsqueeze(1).expand_as(surf_gt)
-    clear_m = (1.0 - cloud_mask) * wm
-    den = clear_m.sum() + 1e-6
-    tgt_bin = (surf_gt > bloom_thresh).float()
-    bce = (F.binary_cross_entropy_with_logits(out["surf_logits"], tgt_bin, reduction="none") * clear_m).sum() / den
-    probs = torch.sigmoid(out["surf_logits"]) * clear_m
-    tgt = tgt_bin * clear_m
-    dice = 1.0 - ((2.0 * (probs * tgt).sum(dim=(-2, -1)) + 1e-5) / (probs.sum(dim=(-2, -1)) + tgt.sum(dim=(-2, -1)) + 1e-5)).mean()
-    conc = torch.sigmoid(out["surf_conc_logits"])
-    l1 = (F.smooth_l1_loss(conc, torch.clamp(surf_gt, 0.0, 1.0), reduction="none") * clear_m).sum() / den
-    return bce + 0.7 * dice + 1.5 * l1
+    with torch.amp.autocast(device_type=surf_gt.device.type, enabled=False):
+        surf_logits = out["surf_logits"].float()
+        surf_conc_logits = out["surf_conc_logits"].float()
+        surf_gt_f = surf_gt.float()
+        cloud_f = cloud_mask.float()
+        water_f = water_mask.float()
+
+        wm = water_f.unsqueeze(1).expand_as(surf_gt_f)
+        clear_m = (1.0 - cloud_f) * wm
+        den = clear_m.sum() + 1e-6
+        tgt_bin = (surf_gt_f > bloom_thresh).float()
+        bce = (F.binary_cross_entropy_with_logits(surf_logits, tgt_bin, reduction="none") * clear_m).sum() / den
+        probs = torch.sigmoid(surf_logits) * clear_m
+        tgt = tgt_bin * clear_m
+        dice = 1.0 - ((2.0 * (probs * tgt).sum(dim=(-2, -1)) + 1e-5) / (probs.sum(dim=(-2, -1)) + tgt.sum(dim=(-2, -1)) + 1e-5)).mean()
+        conc = torch.sigmoid(surf_conc_logits)
+        l1 = (F.smooth_l1_loss(conc, torch.clamp(surf_gt_f, 0.0, 1.0), reduction="none") * clear_m).sum() / den
+        return bce + 0.7 * dice + 1.5 * l1
 
 
 def apply_heavy_cloud_eval(
@@ -929,7 +935,7 @@ def train_and_eval_one(
         scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
         hab_loss = SatHABJEPALoss()
 
-        best_val_f1 = -1.0
+        best_val_key = (-1.0, -1.0, -1e9)
         t0 = time.perf_counter()
         for ep in range(1, epochs + 1):
             model.train()
@@ -955,10 +961,12 @@ def train_and_eval_one(
                             sc, f_aug, w_aug, c_aug, act, met, overshoot_steps=2,
                             probe_vals_seq=p_vals, probe_mask_seq=p_mask, probe_is_surface_only=True,
                         )
-                        loss, _ = hab_loss(out, s_gt, b_gt, c_in, sc[:, 0:1], has_sub, met_seq=met)
                     else:
                         out = model.forward_sequence(sc, f_aug, w_aug, c_aug, met)
-                        loss = compute_baseline_loss(out, s_gt, c_in, sc[:, 0:1])
+                if isinstance(model, SatHABJEPAWorldModel):
+                    loss, _ = hab_loss(out, s_gt, b_gt, c_in, sc[:, 0:1], has_sub, met_seq=met)
+                else:
+                    loss = compute_baseline_loss(out, s_gt, c_in, sc[:, 0:1])
                 scaler.scale(loss).backward()
                 scaler.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -969,8 +977,9 @@ def train_and_eval_one(
             sched.step()
 
             val_m = evaluate_regime(model_name, model, val_loader, device)
-            if val_m["f1"] >= best_val_f1:
-                best_val_f1 = val_m["f1"]
+            val_key = (float(val_m["f1"]), float(val_m["auprc"]), -float(val_m["rmse"]))
+            if val_key >= best_val_key:
+                best_val_key = val_key
                 _atomic_torch_save(model.state_dict(), ckpt_pt)
             if ep == 1 or ep % 5 == 0 or ep == epochs:
                 print(f"    [{model_name} s={seed}] ep={ep}/{epochs} loss={ep_loss/max(1,n_b):.4f} val_F1={val_m['f1']:.4f}")
@@ -1072,11 +1081,12 @@ def main() -> None:
         seeds = [int(x.strip()) for x in args.seeds.split(",") if x.strip()]
         models = [x.strip() for x in args.models.split(",") if x.strip()]
 
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=False)
-    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False)
-    test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False)
-    wd_loader = DataLoader(wd_ds, batch_size=args.batch_size, shuffle=False) if wd_ds else None
-    ood_loader = DataLoader(ood_ds, batch_size=args.batch_size, shuffle=False) if ood_ds else None
+    pin_mem = (device.type == "cuda")
+    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=False, pin_memory=pin_mem)
+    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, pin_memory=pin_mem)
+    test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False, pin_memory=pin_mem)
+    wd_loader = DataLoader(wd_ds, batch_size=args.batch_size, shuffle=False, pin_memory=pin_mem) if wd_ds else None
+    ood_loader = DataLoader(ood_ds, batch_size=args.batch_size, shuffle=False, pin_memory=pin_mem) if ood_ds else None
 
     all_runs: List[Dict[str, Any]] = []
     last_full_model: Optional[SatHABJEPAWorldModel] = None

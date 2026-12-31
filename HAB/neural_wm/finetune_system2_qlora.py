@@ -247,13 +247,19 @@ def train_qlora_simpo(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
+    dev_map: Any = {"": 0} if torch.cuda.is_available() else "auto"
     base_model = AutoModelForCausalLM.from_pretrained(
-        model_id, quantization_config=bnb_cfg, device_map="auto", trust_remote_code=True
+        model_id, quantization_config=bnb_cfg, device_map=dev_map, trust_remote_code=True
     )
     zero_shot_stats = evaluate_system2_batch(base_model, tokenizer, eval_data)
     print("Zero-Shot Qwen2.5-1.5B:", zero_shot_stats)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
-    model = prepare_model_for_kbit_training(base_model)
+    try:
+        model = prepare_model_for_kbit_training(base_model, gradient_checkpointing_kwargs={"use_reentrant": False})
+    except TypeError:
+        model = prepare_model_for_kbit_training(base_model)
     lora_cfg = LoraConfig(
         r=16, lora_alpha=32, lora_dropout=0.05, bias="none", task_type="CAUSAL_LM",
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
@@ -353,6 +359,8 @@ def train_qlora_simpo(
         print(f"  [QLoRA+SimPO ep={ep}/{epochs}] loss={ep_loss/max(1,n_b):.4f}")
         model.save_pretrained(str(ckpt_dir))
 
+    if hasattr(model, "gradient_checkpointing_disable"):
+        model.gradient_checkpointing_disable()
     model.config.use_cache = True
     simpo_stats = evaluate_system2_batch(model, tokenizer, eval_data)
     report = {
