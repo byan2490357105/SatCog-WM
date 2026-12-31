@@ -125,7 +125,7 @@ def train_paired_causal_wm(
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
     loss_fn = SatHABJEPALoss()
-    best_ite = 1e9
+    best_score = 1e9
     best_stats: Dict[str, float] = {}
 
     for ep in range(1, epochs + 1):
@@ -175,11 +175,22 @@ def train_paired_causal_wm(
             loss_c, _ = loss_fn(out_c, surf_c, sub_c, cld_c, sc[:, 0:1], has_sub, met_seq=met_c)
             pred_c_ol_f = pred_c_ol.float()
             pred_t_ol_f = pred_t_ol.float()
-            gt_ite = (surf_c[:, 2:] - surf_t[:, 2:]).float()
-            ite_loss = F.smooth_l1_loss(pred_c_ol_f - pred_t_ol_f, gt_ite)
-            mono_loss = loss_fn.counterfactual_monotonicity_loss(pred_c_ol_f, pred_t_ol_f, iv.float().unsqueeze(1).unsqueeze(1))
+            gt_c_ol = surf_c[:, 2:].float()
+            gt_t_ol = surf_t[:, 2:].float()
+            wm_ol = sc[:, 0:1].unsqueeze(1).expand_as(gt_c_ol).float()
+            iv_norm = (iv.float() / (iv.float().amax(dim=(-2, -1), keepdim=True) + 1e-8)).unsqueeze(1).unsqueeze(1)
+            w_corr = wm_ol * (1.0 + 12.0 * iv_norm)
+            w_corr_den = w_corr.sum() + 1e-6
 
-            total = loss_c + 1.4 * ite_loss + 0.5 * mono_loss
+            ol_recon = (
+                (F.smooth_l1_loss(pred_c_ol_f, gt_c_ol, reduction="none") * w_corr).sum()
+                + (F.smooth_l1_loss(pred_t_ol_f, gt_t_ol, reduction="none") * w_corr).sum()
+            ) / (2.0 * w_corr_den)
+            gt_ite = gt_c_ol - gt_t_ol
+            ite_loss = (F.smooth_l1_loss(pred_c_ol_f - pred_t_ol_f, gt_ite, reduction="none") * w_corr).sum() / w_corr_den
+            mono_loss = loss_fn.counterfactual_monotonicity_loss(pred_c_ol_f, pred_t_ol_f, iv_norm)
+
+            total = loss_c + 2.0 * ol_recon + 2.5 * ite_loss + 1.0 * mono_loss
             scaler.scale(total).backward()
             scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -187,12 +198,13 @@ def train_paired_causal_wm(
             scaler.update()
         sched.step()
 
-        # Validation ITE & monotonicity
+        # Validation open-loop recon, intake-weighted ITE, & monotonicity
         model.eval()
-        ite_errs, viols = [], []
+        recon_errs, intake_ite_errs, ite_errs, viols = [], [], [], []
         with torch.no_grad():
             for batch in va_loader:
                 sc = batch["static_ctx"].to(device)
+                iv_v = batch["intake_value"].to(device).float()
                 with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
                     pc = rollout_open_loop_train(
                         model, sc, batch["obs_fai_ctrl"].to(device), batch["obs_wst_ctrl"].to(device),
@@ -202,17 +214,41 @@ def train_paired_causal_wm(
                         model, sc, batch["obs_fai_trt"].to(device), batch["obs_wst_trt"].to(device),
                         batch["cloud_trt"].to(device), batch["action_trt"].to(device), batch["met_trt"].to(device),
                     )
-                gt_ite = (batch["surf_ctrl"][:, 2:].to(device) - batch["surf_trt"][:, 2:].to(device)).float()
-                ite_errs.append(float(F.l1_loss(pc.float() - pt.float(), gt_ite).item()))
-                viols.append(float((F.relu(pt.float() - pc.float()) > 0.02).float().mean().item() * 100.0))
+                pc_f, pt_f = pc.float(), pt.float()
+                gc = batch["surf_ctrl"][:, 2:].to(device).float()
+                gt = batch["surf_trt"][:, 2:].to(device).float()
+                wm_v = sc[:, 0:1].unsqueeze(1).expand_as(gc).float()
+                iv_v_norm = (iv_v / (iv_v.amax(dim=(-2, -1), keepdim=True) + 1e-8)).unsqueeze(1).unsqueeze(1)
+                w_v = wm_v * iv_v_norm
+                gt_ite = gc - gt
+                pred_ite = pc_f - pt_f
+                recon_v = 0.5 * (
+                    (torch.abs(pc_f - gc) * wm_v).sum() + (torch.abs(pt_f - gt) * wm_v).sum()
+                ) / (wm_v.sum() + 1e-6)
+                intake_ite_v = (torch.abs(pred_ite - gt_ite) * w_v).sum() / (w_v.sum() + 1e-6)
+                recon_errs.append(float(recon_v.item()))
+                intake_ite_errs.append(float(intake_ite_v.item()))
+                ite_errs.append(float(F.l1_loss(pred_ite, gt_ite).item()))
+                viols.append(float((F.relu(pt_f - pc_f) > 0.02).float().mean().item() * 100.0))
+        val_recon = float(np.mean(recon_errs))
+        val_intake_ite = float(np.mean(intake_ite_errs))
         val_ite = float(np.mean(ite_errs))
         val_viol = float(np.mean(viols))
-        if val_ite <= best_ite:
-            best_ite = val_ite
-            best_stats = {"val_ite_mae": round(val_ite, 5), "monotonicity_violation_pct": round(val_viol, 3)}
+        val_score = val_recon + 2.5 * val_intake_ite + 0.01 * val_viol
+        if val_score <= best_score:
+            best_score = val_score
+            best_stats = {
+                "val_recon_mae": round(val_recon, 5),
+                "val_intake_ite_mae": round(val_intake_ite, 5),
+                "val_ite_mae": round(val_ite, 5),
+                "monotonicity_violation_pct": round(val_viol, 3),
+            }
             _atomic_torch_save(model.state_dict(), ckpt_pt)
         if ep == 1 or ep % 5 == 0 or ep == epochs:
-            print(f"  [causal ep={ep}/{epochs}] val_ITE_MAE={val_ite:.5f}, mono_viol={val_viol:.2f}%")
+            print(
+                f"  [causal ep={ep}/{epochs}] val_recon={val_recon:.5f}, "
+                f"val_intake_ITE={val_intake_ite:.5f}, val_ITE={val_ite:.5f}, mono_viol={val_viol:.2f}%"
+            )
 
     model.load_state_dict(torch.load(ckpt_pt, map_location=device, weights_only=True))
     _atomic_json_save(best_stats, train_rep)

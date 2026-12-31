@@ -268,6 +268,7 @@ class SparsePointToFieldAssimilator(nn.Module):
 
     def __init__(self, static_ch: int = 5, latent_ch: int = 64) -> None:
         super().__init__()
+        self.direct_blend = nn.Parameter(torch.tensor(0.85))
         self.probe_enc = nn.Sequential(
             ConvBlock(3, 24, stride=2),
             ConvBlock(24, 32, stride=2),
@@ -282,6 +283,41 @@ class SparsePointToFieldAssimilator(nn.Module):
         self.var_shrink_head = nn.Conv2d(48 + latent_ch, latent_ch, kernel_size=1)
         self.gate_head = nn.Conv2d(48 + 1, latent_ch, kernel_size=1)
 
+    @staticmethod
+    def _diffuse_water(x: torch.Tensor, water_64: torch.Tensor) -> torch.Tensor:
+        y = x * water_64
+        for _ in range(3):
+            y = F.avg_pool2d(y, kernel_size=5, stride=1, padding=2) * water_64
+        return y
+
+    def compute_spatial_correction(
+        self,
+        probe_vals: torch.Tensor,
+        probe_mask: torch.Tensor,
+        water_64: torch.Tensor,
+        prior_pred_64: Optional[torch.Tensor] = None,
+        prior_std_64: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        has_probe = (probe_mask.sum(dim=(1, 2, 3), keepdim=True) > 0.5).to(dtype=probe_vals.dtype)
+        if prior_pred_64 is not None and prior_std_64 is not None:
+            innov = torch.abs(probe_vals - prior_pred_64) / (prior_std_64 + 0.12)
+            # Robust Cauchy trust gate attenuates extreme (>2.2 sigma) single-sensor biofouling spikes
+            trust_64 = 1.0 / (1.0 + (F.relu(innov - 2.2) / 1.5) ** 2)
+            biofouling_score = (innov * probe_mask).amax(dim=(1, 2, 3)) * has_probe.view(-1)
+            eff_mask = probe_mask * trust_64 * water_64
+        else:
+            biofouling_score = torch.zeros(probe_vals.shape[0], device=probe_vals.device, dtype=probe_vals.dtype)
+            eff_mask = probe_mask * water_64
+
+        prior_ref = prior_pred_64 if prior_pred_64 is not None else torch.full_like(probe_vals, 0.15)
+        innov_64 = (probe_vals - prior_ref) * eff_mask
+        w_diff = self._diffuse_water(eff_mask, water_64)
+        innov_diff = self._diffuse_water(innov_64, water_64)
+        support_64 = torch.clamp(w_diff / 0.018, 0.0, 1.0) * water_64 * has_probe
+        innov_field_64 = (innov_diff / (w_diff + 1e-6)) * support_64
+        corr_64 = torch.sigmoid(self.direct_blend) * innov_field_64 * water_64
+        return corr_64, innov_field_64, support_64, biofouling_score
+
     def forward(
         self,
         mu: torch.Tensor,          # (B, 64, 16, 16)
@@ -292,32 +328,27 @@ class SparsePointToFieldAssimilator(nn.Module):
         probe_mask: torch.Tensor,  # (B, 1, 64, 64) binary {0, 1}
         prior_pred_64: Optional[torch.Tensor] = None,
         prior_std_64: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return_corr: bool = False,
+    ) -> Tuple[torch.Tensor, ...]:
         water_64 = static_ctx[:, 0:1]
         water_16 = F.avg_pool2d(water_64, kernel_size=4, stride=4)
-        has_probe = (probe_mask.sum(dim=(1, 2, 3), keepdim=True) > 0.5).to(dtype=mu.dtype)
+        corr_64, innov_field_64, support_64, biofouling_score = self.compute_spatial_correction(
+            probe_vals, probe_mask, water_64, prior_pred_64, prior_std_64
+        )
 
-        if prior_pred_64 is not None and prior_std_64 is not None:
-            innov = torch.abs(probe_vals - prior_pred_64) / (prior_std_64 + 0.12)
-            # Robust Cauchy trust gate attenuates extreme (>2.2 sigma) single-sensor biofouling spikes
-            trust_64 = 1.0 / (1.0 + (F.relu(innov - 2.2) / 1.5) ** 2)
-            biofouling_score = (innov * probe_mask).amax(dim=(1, 2, 3)) * has_probe.view(-1)
-            eff_mask = probe_mask * trust_64
-        else:
-            biofouling_score = torch.zeros(mu.shape[0], device=mu.device, dtype=mu.dtype)
-            eff_mask = probe_mask
-
-        p_in = torch.cat([probe_vals * eff_mask, eff_mask, water_64], dim=1)
+        p_in = torch.cat([innov_field_64, support_64, water_64], dim=1)
         p_feat = self.probe_enc(p_in)
         prop_feat = self.prop(torch.cat([p_feat, s16], dim=1)) * water_16
 
-        probe_dens_16 = F.max_pool2d(eff_mask, kernel_size=4, stride=4)
-        p_gain = torch.sigmoid(self.gate_head(torch.cat([prop_feat, probe_dens_16], dim=1))) * has_probe
+        support_16 = F.max_pool2d(support_64, kernel_size=4, stride=4)
+        p_gain = torch.sigmoid(self.gate_head(torch.cat([prop_feat, support_16], dim=1))) * support_16
         delta_mu = self.delta_mu_head(torch.cat([prop_feat, mu], dim=1))
         var_shrink = F.softplus(self.var_shrink_head(torch.cat([prop_feat, mu], dim=1)))
 
         mu_upd = mu + p_gain * delta_mu
         lv_upd = torch.clamp(logvar - p_gain * var_shrink, min=-6.0, max=-1.0)
+        if return_corr:
+            return mu_upd, lv_upd, biofouling_score, corr_64
         return mu_upd, lv_upd, biofouling_score
 
 
@@ -677,13 +708,14 @@ class SatHABJEPAWorldModel(nn.Module):
                         prior_std = torch.clamp(self.compute_uncertainty_map(lv_sat, size=static_ctx.shape[-2:]), 0.05, 0.40)
                 else:
                     prior_col, prior_std = None, None
-                z_t, lv_q, _ = self.point_assimilator(
+                z_t, lv_q, _, corr_64 = self.point_assimilator(
                     z_sat, lv_sat, static_ctx, s16, probe_vals_seq[:, t], probe_mask_seq[:, t],
-                    prior_pred_64=prior_col, prior_std_64=prior_std,
+                    prior_pred_64=prior_col, prior_std_64=prior_std, return_corr=True,
                 )
             else:
                 z_t = z_sat
                 lv_q = lv_sat
+                corr_64 = None
             if t == 0:
                 z0_state = z_t
 
@@ -691,6 +723,9 @@ class SatHABJEPAWorldModel(nn.Module):
             s_log, sc_log, bc_log, f_pred = self.probe(
                 h, z_t, static_ctx, s32, obs_fai_seq[:, t], cloud_seq[:, t]
             )
+            if corr_64 is not None:
+                p_post = torch.clamp(torch.sigmoid(sc_log.float()) + corr_64.float(), 1e-4, 1.0 - 1e-4)
+                sc_log = torch.logit(p_post).to(dtype=sc_log.dtype)
             h_next, mu_p_next, lv_p_next = self.transition(h, z_t, s16, action_seq[:, t], met_seq[:, t])
             prev_mu_p, prev_lv_p = mu_p_next, lv_p_next
             h = h_next
@@ -839,19 +874,22 @@ class SatHABJEPAWorldModel(nn.Module):
 class SatHABJEPALoss(nn.Module):
     """Combined Surface BCE+Dice+SmoothL1 + Optional Subsurface Loss + DreamerV3 KL + Overshoot."""
 
-    def __init__(self, kl_weight: float = 0.005, free_bits: float = 0.1, bloom_thresh: float = 0.14) -> None:
+    def __init__(
+        self, kl_weight: float = 0.005, free_bits: float = 0.1, bloom_thresh: float = 0.14, pos_weight: float = 4.0
+    ) -> None:
         super().__init__()
         self.kl_weight = kl_weight
         self.free_bits = free_bits
         self.bloom_thresh = bloom_thresh
+        self.pos_weight = pos_weight
 
     @staticmethod
     def _masked_dice(logits: torch.Tensor, targets: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         probs = torch.sigmoid(logits) * mask
         tgt = targets * mask
-        num = 2.0 * (probs * tgt).sum(dim=(-2, -1)) + 1e-5
-        den = probs.sum(dim=(-2, -1)) + tgt.sum(dim=(-2, -1)) + 1e-5
-        return (1.0 - num / den).mean()
+        num = 2.0 * (probs * tgt).sum() + 1e-5
+        den = probs.sum() + tgt.sum() + 1e-5
+        return 1.0 - num / den
 
     @staticmethod
     def _kl_diag(mu_q: torch.Tensor, lv_q: torch.Tensor, mu_p: torch.Tensor, lv_p: torch.Tensor) -> torch.Tensor:
@@ -880,6 +918,7 @@ class SatHABJEPALoss(nn.Module):
         water_mask: torch.Tensor,       # (B, 1, 64, 64)
         has_sub_gt: Optional[torch.Tensor] = None,  # (B,) 1=physics sim with B_sub GT, 0=real sat
         met_seq: Optional[torch.Tensor] = None,     # (B, T, 7) enables cross-regime mass conservation
+        blind_mask: Optional[torch.Tensor] = None,  # (B, T, 1, 64, 64) artificially blinded forecast pixels
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         with torch.amp.autocast(device_type=surf_gt.device.type, enabled=False):
             surf_gt = surf_gt.float()
@@ -900,15 +939,26 @@ class SatHABJEPALoss(nn.Module):
 
             wm = water_mask.unsqueeze(1).expand_as(surf_gt)
             clear_m = (1.0 - cloud_mask) * wm
-            clear_den = clear_m.sum() + 1e-6
+            if blind_mask is not None:
+                bm_f = blind_mask.float()
+                w_pix = clear_m * (1.0 + 4.0 * bm_f)
+            else:
+                bm_f = None
+                w_pix = clear_m
+            w_den = w_pix.sum() + 1e-6
 
             surf_bin = (surf_gt > self.bloom_thresh).float()
-            bce_map = F.binary_cross_entropy_with_logits(surf_logits, surf_bin, reduction="none")
-            bce_surf = (bce_map * clear_m).sum() / clear_den
+            pw = torch.tensor(self.pos_weight, device=surf_gt.device, dtype=torch.float32)
+            bce_map = F.binary_cross_entropy_with_logits(surf_logits, surf_bin, pos_weight=pw, reduction="none")
+            bce_surf = (bce_map * w_pix).sum() / w_den
             dice_surf = self._masked_dice(surf_logits, surf_bin, clear_m)
+            if bm_f is not None:
+                blind_clear = clear_m * bm_f
+                if bool((blind_clear.sum() > 10.0)):
+                    dice_surf = dice_surf + 0.5 * self._masked_dice(surf_logits, surf_bin, blind_clear)
 
             surf_pred = torch.sigmoid(surf_conc_logits)
-            l1_surf = (F.smooth_l1_loss(surf_pred, torch.clamp(surf_gt, 0.0, 1.0), reduction="none") * clear_m).sum() / clear_den
+            l1_surf = (F.smooth_l1_loss(surf_pred, torch.clamp(surf_gt, 0.0, 1.0), reduction="none") * w_pix).sum() / w_den
 
             sub_pred = torch.sigmoid(sub_conc_logits)
             # Optional subsurface supervision (active ONLY when true B_sub exists, i.e., physics sim)

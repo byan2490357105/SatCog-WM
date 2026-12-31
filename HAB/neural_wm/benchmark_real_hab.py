@@ -325,19 +325,24 @@ def build_model_by_name(name: str, matched_params: bool = False) -> Optional[nn.
 
 
 def apply_blind_gap_aug(
-    obs_fai: torch.Tensor, obs_wst: torch.Tensor, cloud_mask: torch.Tensor, prob: float = 0.30
+    obs_fai: torch.Tensor, obs_wst: torch.Tensor, cloud_mask: torch.Tensor, prob: float = 1.0
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Fairly blind the last 1-2 frames on 30% of training samples across ALL models."""
+    """Fairly blind the last 1-2 frames (plus optional interior frame) across ALL models to match forecasting eval."""
     f_out, w_out, c_out = obs_fai.clone(), obs_wst.clone(), cloud_mask.clone()
     b, t = f_out.shape[:2]
     if t < 3:
         return f_out, w_out, c_out
     for i in range(b):
         if torch.rand(1).item() < prob:
-            k = 1 if torch.rand(1).item() < 0.5 else 2
+            k = 1 if torch.rand(1).item() < 0.6 else 2
             f_out[i, -k:] = 0.0
             w_out[i, -k:] = 0.0
             c_out[i, -k:] = 1.0
+            if t >= 5 and torch.rand(1).item() < 0.30:
+                ti = int(torch.randint(1, t - 2, (1,)).item())
+                f_out[i, ti] = 0.0
+                w_out[i, ti] = 0.0
+                c_out[i, ti] = 1.0
     return f_out, w_out, c_out
 
 
@@ -391,6 +396,8 @@ def compute_baseline_loss(
     cloud_mask: torch.Tensor,
     water_mask: torch.Tensor,
     bloom_thresh: float = 0.14,
+    blind_mask: Optional[torch.Tensor] = None,
+    pos_weight: float = 4.0,
 ) -> torch.Tensor:
     with torch.amp.autocast(device_type=surf_gt.device.type, enabled=False):
         surf_logits = out["surf_logits"].float()
@@ -401,14 +408,28 @@ def compute_baseline_loss(
 
         wm = water_f.unsqueeze(1).expand_as(surf_gt_f)
         clear_m = (1.0 - cloud_f) * wm
-        den = clear_m.sum() + 1e-6
+        if blind_mask is not None:
+            bm_f = blind_mask.float()
+            w_pix = clear_m * (1.0 + 4.0 * bm_f)
+        else:
+            bm_f = None
+            w_pix = clear_m
+        w_den = w_pix.sum() + 1e-6
+
         tgt_bin = (surf_gt_f > bloom_thresh).float()
-        bce = (F.binary_cross_entropy_with_logits(surf_logits, tgt_bin, reduction="none") * clear_m).sum() / den
+        pw = torch.tensor(pos_weight, device=surf_gt.device, dtype=torch.float32)
+        bce = (F.binary_cross_entropy_with_logits(surf_logits, tgt_bin, pos_weight=pw, reduction="none") * w_pix).sum() / w_den
         probs = torch.sigmoid(surf_logits) * clear_m
         tgt = tgt_bin * clear_m
-        dice = 1.0 - ((2.0 * (probs * tgt).sum(dim=(-2, -1)) + 1e-5) / (probs.sum(dim=(-2, -1)) + tgt.sum(dim=(-2, -1)) + 1e-5)).mean()
+        dice = 1.0 - ((2.0 * (probs * tgt).sum() + 1e-5) / (probs.sum() + tgt.sum() + 1e-5))
+        if bm_f is not None:
+            blind_clear = clear_m * bm_f
+            if bool((blind_clear.sum() > 10.0)):
+                pb = torch.sigmoid(surf_logits) * blind_clear
+                tb = tgt_bin * blind_clear
+                dice = dice + 0.5 * (1.0 - ((2.0 * (pb * tb).sum() + 1e-5) / (pb.sum() + tb.sum() + 1e-5)))
         conc = torch.sigmoid(surf_conc_logits)
-        l1 = (F.smooth_l1_loss(conc, torch.clamp(surf_gt_f, 0.0, 1.0), reduction="none") * clear_m).sum() / den
+        l1 = (F.smooth_l1_loss(conc, torch.clamp(surf_gt_f, 0.0, 1.0), reduction="none") * w_pix).sum() / w_den
         return bce + 0.7 * dice + 1.5 * l1
 
 
@@ -596,6 +617,7 @@ def evaluate_active_sensing_real(
                     mu_cur = prev_mu_p if prev_mu_p is not None else torch.zeros(b, model.latent_ch, 16, 16, device=device)
                     lv_cur = prev_lv_p if prev_lv_p is not None else torch.full_like(mu_cur, -2.0)
 
+                    corr_64 = None
                     if k_budget > 0:
                         voi_map, std_map = model.compute_decision_aware_voi_map(
                             mu_cur, lv_cur, static_ctx, intake_val, met_vec[:, -1], h, s32
@@ -618,12 +640,12 @@ def evaluate_active_sensing_real(
                         _, sc_prior, _, _ = model.probe(h, mu_cur, static_ctx, s32, obs_fai=None, cloud_mask=None)
                         prior_surf = torch.sigmoid(sc_prior)
                         prior_std = torch.clamp(model.compute_uncertainty_map(lv_cur, size=(64, 64)), 0.05, 0.40)
-                        mu_cur, lv_cur, _ = model.assimilate_sparse_probes(
-                            mu_cur, lv_cur, static_ctx, s16, probe_v, probe_m, prior_surf, prior_std
+                        mu_cur, lv_cur, _, corr_64 = model.point_assimilator(
+                            mu_cur, lv_cur, static_ctx, s16, probe_v, probe_m, prior_surf, prior_std, return_corr=True
                         )
 
                     _, sc_log, _, _ = model.probe(h, mu_cur, static_ctx, s32, obs_fai=None, cloud_mask=None)
-                    pred_c = torch.sigmoid(sc_log)[:, 0]
+                    pred_c = torch.clamp(torch.sigmoid(sc_log) + (corr_64 if corr_64 is not None else 0.0), 0.0, 1.0)[:, 0]
                     gt_c = surf_gt[:, -1, 0]
                     eval_m = (static_ctx[:, 0] > 0.5) & (cloud_m[:, -1, 0] < 0.5)
                     if bool(eval_m.any()):
@@ -952,11 +974,12 @@ def train_and_eval_one(
                 b_gt = batch["sub_gt"].to(device)
                 has_sub = batch["has_sub_gt"].to(device)
 
-                f_aug, w_aug, c_aug = apply_blind_gap_aug(f_in, w_in, c_in, prob=0.30)
+                f_aug, w_aug, c_aug = apply_blind_gap_aug(f_in, w_in, c_in, prob=1.0)
+                blind_mask = ((c_aug > 0.5) & (c_in < 0.5)).float()
                 opt.zero_grad(set_to_none=True)
                 with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
                     if isinstance(model, SatHABJEPAWorldModel):
-                        p_vals, p_mask = sample_training_sparse_probes(s_gt, c_in, c_aug, sc[:, 0:1], prob=0.25)
+                        p_vals, p_mask = sample_training_sparse_probes(s_gt, c_in, c_aug, sc[:, 0:1], prob=0.50)
                         out = model.forward_sequence(
                             sc, f_aug, w_aug, c_aug, act, met, overshoot_steps=2,
                             probe_vals_seq=p_vals, probe_mask_seq=p_mask, probe_is_surface_only=True,
@@ -964,9 +987,9 @@ def train_and_eval_one(
                     else:
                         out = model.forward_sequence(sc, f_aug, w_aug, c_aug, met)
                 if isinstance(model, SatHABJEPAWorldModel):
-                    loss, _ = hab_loss(out, s_gt, b_gt, c_in, sc[:, 0:1], has_sub, met_seq=met)
+                    loss, _ = hab_loss(out, s_gt, b_gt, c_in, sc[:, 0:1], has_sub, met_seq=met, blind_mask=blind_mask)
                 else:
-                    loss = compute_baseline_loss(out, s_gt, c_in, sc[:, 0:1])
+                    loss = compute_baseline_loss(out, s_gt, c_in, sc[:, 0:1], blind_mask=blind_mask)
                 scaler.scale(loss).backward()
                 scaler.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -982,7 +1005,7 @@ def train_and_eval_one(
                 best_val_key = val_key
                 _atomic_torch_save(model.state_dict(), ckpt_pt)
             if ep == 1 or ep % 5 == 0 or ep == epochs:
-                print(f"    [{model_name} s={seed}] ep={ep}/{epochs} loss={ep_loss/max(1,n_b):.4f} val_F1={val_m['f1']:.4f}")
+                print(f"    [{model_name} s={seed}] ep={ep}/{epochs} loss={ep_loss/max(1,n_b):.4f} val_F1={val_m['f1']:.4f} val_AUPRC={val_m['auprc']:.4f}")
 
         model.load_state_dict(torch.load(ckpt_pt, map_location=device, weights_only=True))
         train_sec = round(time.perf_counter() - t0, 1)
