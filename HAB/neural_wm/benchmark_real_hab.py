@@ -438,7 +438,7 @@ def apply_heavy_cloud_eval(
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Deterministically add 24x24 cloud deck blocks on evaluation inputs while keeping GT intact."""
     if cloud_rate <= 0.0:
-        return obs_fai, obs_wst, cloud_mask
+        return obs_fai.clone(), obs_wst.clone(), cloud_mask.clone()
     f_out, w_out, c_out = obs_fai.clone(), obs_wst.clone(), cloud_mask.clone()
     gen = torch.Generator(device="cpu").manual_seed(20260 + seed_offset)
     b, t, _, h, w = f_out.shape
@@ -478,6 +478,7 @@ def evaluate_regime(
             surf_gt = batch["surf_gt"].to(device)
 
             # Evaluate forecasting on final frame using history [0..T-2] visible and final frame blinded
+            orig_cloud_last = cloud_m[:, -1].clone()
             obs_f_in, obs_w_in, cl_in = apply_heavy_cloud_eval(obs_fai, obs_wst, cloud_m, extra_cloud_rate, b_idx)
             obs_f_in[:, -1] = 0.0
             obs_w_in[:, -1] = 0.0
@@ -506,7 +507,7 @@ def evaluate_regime(
             wm = static_ctx[:, 0:1] > 0.5
             gt_last = surf_gt[:, -1]
             # Evaluate on originally clear water pixels of the target frame
-            eval_m = wm & (cloud_m[:, -1] < 0.5)
+            eval_m = wm & (orig_cloud_last < 0.5)
             for bi in range(static_ctx.shape[0]):
                 m = eval_m[bi, 0]
                 if int(m.sum().item()) < 10:
