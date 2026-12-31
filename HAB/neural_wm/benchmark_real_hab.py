@@ -603,7 +603,12 @@ def evaluate_active_sensing_real(
                     s32, s16 = model.encoder.encode_static(static_ctx)
                     prev_mu_p = None
                     prev_lv_p = None
+                    mem_fai = None
+                    mem_vis = None
                     for t in range(t_len - 1):
+                        mem_fai, mem_vis = model.step_obs_memory(
+                            mem_fai, mem_vis, obs_f_in[:, t], cl_in[:, t], static_ctx, met_vec[:, t], is_first=(t == 0)
+                        )
                         mu_q, lv_q, surf_vis, sub_vis = model.encoder.encode_obs(
                             h, s16, obs_f_in[:, t], obs_w_in[:, t], cl_in[:, t], met_vec[:, t]
                         )
@@ -614,6 +619,9 @@ def evaluate_active_sensing_real(
                             z_t = kg * mu_q + (1.0 - kg) * prev_mu_p
                         h, prev_mu_p, prev_lv_p = model.transition(h, z_t, s16, batch["action"][:, t].to(device), met_vec[:, t])
 
+                    mem_fai, mem_vis = model.step_obs_memory(
+                        mem_fai, mem_vis, obs_f_in[:, -1], cl_in[:, -1], static_ctx, met_vec[:, -1], is_first=False
+                    )
                     # Prior at final step t = T-1 before active probe
                     mu_cur = prev_mu_p if prev_mu_p is not None else torch.zeros(b, model.latent_ch, 16, 16, device=device)
                     lv_cur = prev_lv_p if prev_lv_p is not None else torch.full_like(mu_cur, -2.0)
@@ -638,14 +646,14 @@ def evaluate_active_sensing_real(
                             score = voi_map
                         probe_m, _ = select_top_k_probes(score, avail, k=k_budget, min_sep_cells=6)
                         probe_v = surf_gt[:, -1] * probe_m
-                        _, sc_prior, _, _ = model.probe(h, mu_cur, static_ctx, s32, obs_fai=None, cloud_mask=None)
+                        _, sc_prior, _, _ = model.probe(h, mu_cur, static_ctx, s32, obs_fai=mem_fai, cloud_mask=1.0 - mem_vis)
                         prior_surf = torch.sigmoid(sc_prior)
                         prior_std = torch.clamp(model.compute_uncertainty_map(lv_cur, size=(64, 64)), 0.05, 0.40)
                         mu_cur, lv_cur, _, corr_64 = model.point_assimilator(
                             mu_cur, lv_cur, static_ctx, s16, probe_v, probe_m, prior_surf, prior_std, return_corr=True
                         )
 
-                    _, sc_log, _, _ = model.probe(h, mu_cur, static_ctx, s32, obs_fai=None, cloud_mask=None)
+                    _, sc_log, _, _ = model.probe(h, mu_cur, static_ctx, s32, obs_fai=mem_fai, cloud_mask=1.0 - mem_vis)
                     pred_c = torch.clamp(torch.sigmoid(sc_log) + (corr_64 if corr_64 is not None else 0.0), 0.0, 1.0)[:, 0]
                     gt_c = surf_gt[:, -1, 0]
                     eval_m = (static_ctx[:, 0] > 0.5) & (cloud_m[:, -1, 0] < 0.5)

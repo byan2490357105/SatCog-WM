@@ -64,3 +64,13 @@ Fire/neural_wm/outputs_*/
 !docs/data/*.json
 HAB/sathab_realts_v1/
 HAB/sathab_probe_*/
+HAB/sathab_paper_light/
+HAB/sathab_paper_*/
+HAB/sathab_*_results*/
+HAB/sathab_stage2_outputs/
+HAB/neural_wm/outputs_*/
+HAB/noaa_cache/
+HAB/noaa_csvs/
+**/outputs_real_hab/
+**/outputs_active_causal/
+**/outputs_edge_profile/

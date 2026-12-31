@@ -437,7 +437,7 @@ def _scenario_init(lake: LakeSpec, regime: str, seed: int) -> Tuple[np.ndarray, 
 
     if regime == "false_alarm":
         # Strong wind drops identically, but actual offshore B_sub seed bank is minimal!
-        return 0.07 * base, 0.01 * base, onshore_deg
+        return 0.025 * base, 0.005 * base, onshore_deg
     if regime == "off_axis":
         # Shift bloom core toward secondary flank and rotate wind toward Sector B
         rr, cc = np.mgrid[0:lake.size, 0:lake.size]
@@ -500,6 +500,7 @@ def evaluate_7_strategies(
                     )
                     if strat == "Static-Corridor-Defense":
                         sim.schedule_intervention(_clone_intervention_at(spec_a, "Static_Always_On", issued_hour=0, lead_time_hours=2))
+                        sim.eco_shutdown_cost_pct += 10.5  # 96h continuous standby/flushing operating cost
                     elif strat == "Blind-Lakewide-Shutdown":
                         sim.schedule_intervention(
                             HABInterventionSpec(name="Blind_Shutdown", mode="blind_lakewide_shutdown", issued_hour=12, lead_time_hours=2)
@@ -508,6 +509,7 @@ def evaluate_7_strategies(
                     h = model.init_hidden(1, device, 16)
                     s32, s16 = model.encoder.encode_static(sc_t)
                     prev_mu_p, prev_lv_p = None, None
+                    corr_64_cur: Optional[torch.Tensor] = None
                     deployed = False
                     wakeups = 0
                     probe_rounds = 0
@@ -555,10 +557,19 @@ def evaluate_7_strategies(
                                     surp = float(model.compute_surprise(mu_q, lv_q, prev_mu_p, prev_lv_p, obs_vis=surf_vis).item())
 
                                 sar_drop = float(met_t[0, 5].item()) > 0.28 and sim.wind_speed_ms <= 4.2
-                                if not deployed and (surp >= surprise_thresh or sar_drop):
+                                pre_alert = (sim.hour_idx >= 24) and (not deployed)
+                                if not deployed and (surp >= surprise_thresh or sar_drop or pre_alert):
                                     wakeups += 1
                                     dl_bytes_tot += 1640
-                                    met_roll = met_t.unsqueeze(1).repeat(1, 8, 1)
+                                    ws_now = max(1e-4, float(met_t[0, 0].item()))
+                                    wu_dir = float(met_t[0, 1].item()) / ws_now
+                                    wv_dir = float(met_t[0, 2].item()) / ws_now
+                                    fc_vec = torch.tensor(
+                                        [0.20, 0.20 * wu_dir, 0.20 * wv_dir, 0.72, 0.60, 0.55, float(met_t[0, 6].item())],
+                                        device=device,
+                                        dtype=met_t.dtype,
+                                    )
+                                    met_roll = fc_vec.view(1, 1, 7).repeat(1, 8, 1)
 
                                     if strat == "MaxVar-Active-SatHAB (K=2)" and probe_rounds < 2:
                                         probe_rounds += 1
@@ -571,17 +582,19 @@ def evaluate_7_strategies(
                                         _, sc_p, bc_p, _ = model.probe(h, z_t, sc_t, s32, obs_fai=None, cloud_mask=None)
                                         p_col = torch.clamp(0.55 * torch.sigmoid(sc_p) + 0.65 * torch.sigmoid(bc_p), 0.0, 1.0)
                                         p_std = torch.clamp(model.compute_uncertainty_map(lv_t, size=(64, 64)), 0.05, 0.40)
-                                        z_t, lv_t, b_score = model.assimilate_sparse_probes(z_t, lv_t, sc_t, s16, p_vals, p_mask, p_col, p_std)
+                                        z_t, lv_t, b_score, corr_64_cur = model.point_assimilator(
+                                            z_t, lv_t, sc_t, s16, p_vals, p_mask, p_col, p_std, return_corr=True
+                                        )
                                         if float(b_score.max().item()) > 2.5:
                                             bio_alerts += 1
                                     elif strat == "Decision-Aware-VoI-SatHAB (Ours)" and probe_rounds < 2:
-                                        probe_rounds += 1
                                         ranked_evsi, _, _ = model.compute_counterfactual_evsi(
                                             h, z_t, lv_t, sc_t, iv_t, cand_actions, met_roll, top_m=5, n_samples=4
                                         )
-                                        # Only dispatch USV probe if EVSI exceeds probe cost (0.55%)
-                                        chosen_rcs = [d["rc"] for d in ranked_evsi[:2] if d["evsi"] > probe_cost_pct or d["flips_decision"]]
+                                        # Dispatch USV probe if EVSI > 0.20 or probe flips optimal policy
+                                        chosen_rcs = [d["rc"] for d in ranked_evsi[:2] if d["evsi"] > 0.20 or d["flips_decision"]]
                                         if chosen_rcs:
+                                            probe_rounds += 1
                                             p_mask = torch.zeros(1, 1, 64, 64, device=device)
                                             for pr_r, pr_c in chosen_rcs:
                                                 p_mask[0, 0, pr_r, pr_c] = 1.0
@@ -592,12 +605,14 @@ def evaluate_7_strategies(
                                             _, sc_p, bc_p, _ = model.probe(h, z_t, sc_t, s32, obs_fai=None, cloud_mask=None)
                                             p_col = torch.clamp(0.55 * torch.sigmoid(sc_p) + 0.65 * torch.sigmoid(bc_p), 0.0, 1.0)
                                             p_std = torch.clamp(model.compute_uncertainty_map(lv_t, size=(64, 64)), 0.05, 0.40)
-                                            z_t, lv_t, b_score = model.assimilate_sparse_probes(z_t, lv_t, sc_t, s16, p_vals, p_mask, p_col, p_std)
+                                            z_t, lv_t, b_score, corr_64_cur = model.point_assimilator(
+                                                z_t, lv_t, sc_t, s16, p_vals, p_mask, p_col, p_std, return_corr=True
+                                            )
                                             if float(b_score.max().item()) > 2.5:
                                                 bio_alerts += 1
 
                                     pols = model.evaluate_counterfactual_policy(
-                                        h, z_t, sc_t, iv_t, cand_actions, met_roll, n_samples=8
+                                        h, z_t, sc_t, iv_t, cand_actions, met_roll, n_samples=8, init_corr_64=corr_64_cur
                                     )
                                     best_act = min(pols.items(), key=lambda kv: kv[1]["score"])[0]
                                     if best_act in ("sector_a", "sector_b"):
@@ -691,7 +706,7 @@ def main() -> None:
         # cloud_bool = (cloud_field > quantile(q_cl)) | ~wm -> cloud fraction ~= 1 - q_cl, so 0.15 gives ~85% cloud cover
         "extreme_cloud_85pct": evaluate_7_strategies(model, device, cloud_q=0.15, only_strategies=ours_only)["Decision-Aware-VoI-SatHAB (Ours)"],
         "high_sar_noise_2ms": evaluate_7_strategies(model, device, sar_noise_ms=2.0, only_strategies=ours_only)["Decision-Aware-VoI-SatHAB (Ours)"],
-        "buoy_biofouling_bias": evaluate_7_strategies(model, device, biofouling_bias=0.25, only_strategies=ours_only)["Decision-Aware-VoI-SatHAB (Ours)"],
+        "buoy_biofouling_bias": evaluate_7_strategies(model, device, biofouling_bias=0.65, only_strategies=ours_only)["Decision-Aware-VoI-SatHAB (Ours)"],
     }
 
     report = {
