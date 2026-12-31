@@ -34,6 +34,7 @@ import tempfile
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
+import warnings
 
 import matplotlib
 
@@ -667,20 +668,19 @@ def _extract_s2_day_item(
         for attempt in range(3):
             signed_href = sas_mgr.sign(href, collection) if sas_mgr is not None else href
             try:
-                with rasterio.Env(**env_opts):
-                    with rasterio.open(signed_href) as src:
-                        src_nd = 0 if src.nodata is None else src.nodata
-                        with WarpedVRT(
-                            src,
-                            crs="EPSG:4326",
-                            transform=dst_transform,
-                            width=w,
-                            height=h,
-                            resampling=Resampling.nearest if is_mask else Resampling.bilinear,
-                            src_nodata=src_nd,
-                            nodata=0,
-                        ) as vrt:
-                            arr = vrt.read(1).astype(np.float32)
+                with rasterio.open(signed_href) as src:
+                    src_nd = 0 if src.nodata is None else src.nodata
+                    with WarpedVRT(
+                        src,
+                        crs="EPSG:4326",
+                        transform=dst_transform,
+                        width=w,
+                        height=h,
+                        resampling=Resampling.nearest if is_mask else Resampling.bilinear,
+                        src_nodata=src_nd,
+                        nodata=0,
+                    ) as vrt:
+                        arr = vrt.read(1).astype(np.float32)
                 if not is_mask:
                     arr = np.where(arr <= 0.0, np.nan, arr)
                 return arr
@@ -693,24 +693,26 @@ def _extract_s2_day_item(
         assert last_exc is not None
         raise last_exc
 
-    # Read tiny 20m SCL overview FIRST; skip 10m B04/B08/B11 downloads on 100% clouded/nodata/land tiles
-    scl = _read_to_grid(assets[k_scl].href, is_mask=True).astype(np.int32)
-    # Sentinel-2 SCL: 6=Water, 4/5=Veg/Bare (land), 3/8/9/10/11=Shadow/Cloud/Cirrus/Snow
-    # Note: Sen2Cor routinely classifies dense floating cyanobacteria scums over water as SCL=4 (Vegetation),
-    # so is_land votes seasonal water_mask while SCL=4 is NOT masked as bad (true land is masked later by ~water_mask).
-    is_land = np.isin(scl, [4, 5])
-    scl_bad = np.isin(scl, [0, 1, 2, 3, 5, 7, 8, 9, 10, 11])
-    if not np.any(~scl_bad):
-        nan_grid = np.full((h, w), np.nan, dtype=np.float32)
-        discovered["diag_inland_flag"] = "S2_SCL"
-        discovered["diag_finite_r665_pct"] = "0.0"
-        discovered["diag_land_pct"] = f"{float(np.mean(is_land) * 100.0):.1f}"
-        discovered["diag_clear_pct"] = "0.0"
-        return {"afai": nan_grid, "ci_cyano": nan_grid.copy(), "chl_nn": nan_grid.copy()}, is_land, np.ones((h, w), dtype=bool), discovered
+    # Share one rasterio.Env across all 4 bands of this tile (reuses GDAL VSI_CACHE & HTTP connections)
+    with rasterio.Env(**env_opts):
+        # Read tiny 20m SCL overview FIRST; skip 10m B04/B08/B11 downloads on 100% clouded/nodata/land tiles
+        scl = _read_to_grid(assets[k_scl].href, is_mask=True).astype(np.int32)
+        # Sentinel-2 SCL: 6=Water, 4/5=Veg/Bare (land), 3/8/9/10/11=Shadow/Cloud/Cirrus/Snow
+        # Note: Sen2Cor routinely classifies dense floating cyanobacteria scums over water as SCL=4 (Vegetation),
+        # so is_land votes seasonal water_mask while SCL=4 is NOT masked as bad (true land is masked later by ~water_mask).
+        is_land = np.isin(scl, [4, 5])
+        scl_bad = np.isin(scl, [0, 1, 2, 3, 5, 7, 8, 9, 10, 11])
+        if not np.any(~scl_bad):
+            nan_grid = np.full((h, w), np.nan, dtype=np.float32)
+            discovered["diag_inland_flag"] = "S2_SCL"
+            discovered["diag_finite_r665_pct"] = "0.0"
+            discovered["diag_land_pct"] = f"{float(np.mean(is_land) * 100.0):.1f}"
+            discovered["diag_clear_pct"] = "0.0"
+            return {"afai": nan_grid, "ci_cyano": nan_grid.copy(), "chl_nn": nan_grid.copy()}, is_land, np.ones((h, w), dtype=bool), discovered
 
-    b04 = _read_to_grid(assets[k_b04].href) * 0.0001
-    b08 = _read_to_grid(assets[k_b08].href) * 0.0001
-    b11 = _read_to_grid(assets[k_b11].href) * 0.0001
+        b04 = _read_to_grid(assets[k_b04].href) * 0.0001
+        b08 = _read_to_grid(assets[k_b08].href) * 0.0001
+        b11 = _read_to_grid(assets[k_b11].href) * 0.0001
 
     invalid_refl = (~np.isfinite(b04)) | (~np.isfinite(b08)) | (~np.isfinite(b11))
     is_bad = scl_bad | invalid_refl
@@ -800,6 +802,8 @@ def _dedup_daily_items(
             continue
         ov = _bbox_overlap_frac(getattr(it, "bbox", None), target_bbox)
         cc = float((getattr(it, "properties", None) or {}).get("eo:cloud_cover", 50.0) or 50.0)
+        if max_per_day is not None and cc >= 92.0:
+            continue
         by_day.setdefault(dt_str, []).append((ov, -cc, it))
 
     selected: List[Any] = []
@@ -977,7 +981,9 @@ def _build_static_ctx_real(cfg: LakeConfig, water_mask: np.ndarray, ci_stack: np
     valid_any = np.any(np.isfinite(ci_stack), axis=0)
     chronic = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
     if np.any(valid_any):
-        mean_ci = np.nanmean(ci_stack, axis=0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            mean_ci = np.nanmean(ci_stack, axis=0)
         mean_ci = np.nan_to_num(mean_ci, nan=0.0)
         p95 = max(1e-5, float(np.percentile(mean_ci[water_mask], 95)) if np.any(water_mask) else 1e-5)
         chronic = np.where(water_mask, np.clip(mean_ci / p95, 0.0, 1.0), 0.0).astype(np.float32)
