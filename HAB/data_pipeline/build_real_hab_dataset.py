@@ -1002,6 +1002,70 @@ def _split_from_year(cfg: LakeConfig, year: int) -> str:
     return "test"
 
 
+def _bin_year_cadence(
+    year_npz: Dict[str, np.ndarray],
+    wm: np.ndarray,
+    cadence_days: int,
+) -> Dict[str, np.ndarray]:
+    """Composite daily satellite & meteorology stacks into `cadence_days`-day bins."""
+    if cadence_days <= 1:
+        return year_npz
+    ci = year_npz["ci_cyano"]
+    afai = year_npz["afai"]
+    cloud = year_npz["cloud_mask"]
+    met_vec = year_npz["met_vec"]
+    ws = year_npz["wind_speed_ms"]
+    prev_w3 = year_npz["prev_wind_3d_ms"]
+    temp = year_npz["temp_c"]
+    dates = np.asarray(year_npz["dates"]).astype(str)
+
+    n_days, h, w = ci.shape
+    n_bins = n_days // cadence_days
+    if n_bins < 2:
+        return year_npz
+
+    b_ci = np.full((n_bins, h, w), np.nan, dtype=np.float32)
+    b_afai = np.full((n_bins, h, w), np.nan, dtype=np.float32)
+    b_cl = np.ones((n_bins, h, w), dtype=np.float32)
+    b_met = np.zeros((n_bins, met_vec.shape[1]), dtype=np.float32)
+    b_ws = np.zeros(n_bins, dtype=np.float32)
+    b_pw3 = np.zeros(n_bins, dtype=np.float32)
+    b_temp = np.zeros(n_bins, dtype=np.float32)
+    b_dates = np.empty(n_bins, dtype=dates.dtype)
+
+    for bi in range(n_bins):
+        s0, s1 = bi * cadence_days, (bi + 1) * cadence_days
+        last_clear_di: Optional[int] = None
+        for di in range(s0, s1):
+            m = (cloud[di] < 0.5) & wm & np.isfinite(ci[di])
+            if np.any(m):
+                b_ci[bi][m] = ci[di][m]
+                b_afai[bi][m] = afai[di][m]
+                b_cl[bi][m] = 0.0
+                if np.sum(m) >= 20:
+                    last_clear_di = di
+        ref_di = last_clear_di if last_clear_di is not None else (s1 - 1)
+        prev_peak = float(max(prev_w3[ref_di], np.max(ws[max(0, ref_di - 5) : max(1, ref_di)])))
+        b_dates[bi] = dates[ref_di]
+        b_ws[bi] = float(ws[ref_di])
+        b_pw3[bi] = prev_peak
+        b_temp[bi] = float(temp[ref_di])
+        m_row = met_vec[ref_di].copy()
+        m_row[5] = np.clip(max(0.0, prev_peak - float(ws[ref_di])) / 8.0, 0.0, 1.5)
+        b_met[bi] = m_row
+
+    return {
+        "ci_cyano": b_ci,
+        "afai": b_afai,
+        "cloud_mask": b_cl,
+        "met_vec": b_met,
+        "wind_speed_ms": b_ws,
+        "prev_wind_3d_ms": b_pw3,
+        "temp_c": b_temp,
+        "dates": b_dates,
+    }
+
+
 def _window_lake_year(
     cfg: LakeConfig,
     year_npz: Dict[str, np.ndarray],
@@ -1012,17 +1076,19 @@ def _window_lake_year(
     min_valid_frames: int = 2,
     bloom_scale: float = 0.035,
     require_clear_target: bool = False,
+    cadence_days: int = 1,
 ) -> Dict[str, np.ndarray]:
-    ci = year_npz["ci_cyano"]          # (D, 64, 64)
-    afai = year_npz["afai"]
-    cloud = year_npz["cloud_mask"]     # (D, 64, 64)
-    met_vec = year_npz["met_vec"]      # (D, 7)
-    ws = year_npz["wind_speed_ms"]     # (D,)
-    prev_w3 = year_npz["prev_wind_3d_ms"]
-    temp = year_npz["temp_c"]          # (D,)
-    dates = np.asarray(year_npz["dates"]).astype(str)
-    n_days = ci.shape[0]
     wm = static_ctx[0] > 0.5
+    src_npz = _bin_year_cadence(year_npz, wm, cadence_days)
+    ci = src_npz["ci_cyano"]          # (D, 64, 64)
+    afai = src_npz["afai"]
+    cloud = src_npz["cloud_mask"]     # (D, 64, 64)
+    met_vec = src_npz["met_vec"]      # (D, 7)
+    ws = src_npz["wind_speed_ms"]     # (D,)
+    prev_w3 = src_npz["prev_wind_3d_ms"]
+    temp = src_npz["temp_c"]          # (D,)
+    dates = np.asarray(src_npz["dates"]).astype(str)
+    n_days = ci.shape[0]
 
     # Normalize optical bloom signal using a fixed cross-year physical scale (prevents year-to-year drift)
     bloom_raw = np.where(np.isfinite(ci), ci, afai)
@@ -1051,16 +1117,16 @@ def _window_lake_year(
         wst_w = np.broadcast_to(wst_val[:, None, None, None], (seq_len, 1, GRID_SIZE, GRID_SIZE)).copy()
         wst_w = np.where(cl_w[:, None, :, :] < 0.5, wst_w, 0.0).astype(np.float32)
 
-        # Wind-drop surfacing tag: prior 3-day wind > 4.5 m/s dropping to <= 3.5 m/s with observed bloom jump
+        # Wind-drop surfacing tag: prior peak wind > 3.5 m/s dropping >= 1.2 m/s to <= 3.8 m/s with observed bloom jump
         is_wd = 0
         for t in range(1, seq_len):
             di = start + t
-            if prev_w3[di] > 4.5 and ws[di] <= 3.5 and np.any(cl_w[t] < 0.5):
+            if prev_w3[di] > 3.5 and ws[di] <= 3.8 and (prev_w3[di] - ws[di]) >= 1.2 and np.any(cl_w[t] < 0.5):
                 m_cur = float(np.mean(fai_w[t, 0][cl_w[t] < 0.5]))
                 prev_clear_idx = next((tp for tp in range(t - 1, -1, -1) if np.any(cl_w[tp] < 0.5)), None)
                 if prev_clear_idx is not None:
                     m_prev = float(np.mean(fai_w[prev_clear_idx, 0][cl_w[prev_clear_idx] < 0.5]))
-                    if m_cur > m_prev + 0.03:
+                    if m_cur > m_prev + 0.02:
                         is_wd = 1
                         break
                 elif m_cur > 0.08:
@@ -1138,6 +1204,8 @@ def build_real_hab_dataset(
     resume: bool = True,
     workers: int = 10,
     include_extra_bands: bool = False,
+    cadence_days: int = 0,
+    offline_rewindow_only: bool = False,
 ) -> Path:
     out_root = Path(out_dir)
     cache_dir = out_root / "raw_cache"
@@ -1149,9 +1217,11 @@ def build_real_hab_dataset(
         years = [2023]
         season_mmdd = ("07-10", "07-23")  # 14-day summer bloom probe
 
+    eff_cadence = cadence_days if cadence_days > 0 else (3 if source == "s2" else 1)
     manifest: Dict[str, Any] = {
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "source": source,
+        "cadence_days": eff_cadence,
         "sanity_check_only": sanity_check_only,
         "years": years,
         "season_mmdd": list(season_mmdd),
@@ -1181,7 +1251,13 @@ def build_real_hab_dataset(
             start_d = f"{yr}-{season_mmdd[0]}"
             end_d = f"{yr}-{season_mmdd[1]}"
             npz_path = cache_dir / f"{cfg.name}_{yr}.npz"
-            if resume and npz_path.exists() and not sanity_check_only:
+            if offline_rewindow_only:
+                if not npz_path.exists():
+                    raise FileNotFoundError(f"Offline rewindow requested but missing cache: {npz_path}")
+                print(f"  [offline] Loading cached {npz_path.name}")
+                loaded = dict(np.load(npz_path, allow_pickle=False))
+                loaded_years[yr] = loaded
+            elif resume and npz_path.exists() and not sanity_check_only:
                 print(f"  [resume] Loading cached {npz_path.name}")
                 loaded = dict(np.load(npz_path, allow_pickle=False))
                 loaded_years[yr] = loaded
@@ -1252,15 +1328,15 @@ def build_real_hab_dataset(
 
         if not sanity_check_only:
             fixed_scale = 1.0 if (cfg.name == "erie_west" and erie_nccos_dir) else (0.15 if source == "s2" else 0.035)
-            eff_stride = 1 if source == "s2" else stride
-            req_target = (source == "s2")
+            eff_stride = 1 if (source == "s2" or eff_cadence > 1) else stride
             for yr, ydata in loaded_years.items():
+                sp = _split_from_year(cfg, yr)
+                req_target = (source == "s2" or eff_cadence > 1) and (sp != "train")
                 win = _window_lake_year(
                     cfg, ydata, static_ctx, intake_val, seq_len=seq_len, stride=eff_stride,
-                    bloom_scale=fixed_scale, require_clear_target=req_target,
+                    bloom_scale=fixed_scale, require_clear_target=req_target, cadence_days=eff_cadence,
                 )
                 if win:
-                    sp = _split_from_year(cfg, yr)
                     split_buckets[sp].append(win)
 
     if not sanity_check_only:
@@ -1300,6 +1376,8 @@ def main() -> None:
     p.add_argument("--no-resume", action="store_true")
     p.add_argument("--workers", type=int, default=10)
     p.add_argument("--include-extra-bands", action="store_true")
+    p.add_argument("--cadence-days", type=int, default=0, help="0=auto (3d for s2, 1d for olci)")
+    p.add_argument("--offline-rewindow-only", action="store_true", help="Rebuild splits strictly from existing raw_cache")
     args = p.parse_args()
 
     lakes = [x.strip() for x in args.lakes.split(",") if x.strip()]
@@ -1317,6 +1395,8 @@ def main() -> None:
         resume=not args.no_resume,
         workers=args.workers,
         include_extra_bands=args.include_extra_bands,
+        cadence_days=args.cadence_days,
+        offline_rewindow_only=args.offline_rewindow_only,
     )
 
 
